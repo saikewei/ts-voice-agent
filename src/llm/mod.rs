@@ -311,15 +311,13 @@ impl LlmClient {
         let mut splitter = SentenceSplitter::default();
 
         for _round in 0..=MAX_TOOL_ROUNDS {
-            let body = json!({
-                "model": self.model,
-                "modalities": ["text"],
-                "messages": messages,
-                "tools": tools,
-                "stream": true,
-                "enable_search": meta.enable_search,
-                "enable_thinking": self.enable_thinking
-            });
+            let body = build_chat_request_body(
+                &self.model,
+                &messages,
+                &tools,
+                meta.enable_search,
+                self.enable_thinking,
+            );
 
             let round_res = self
                 .stream_completion_round(&body, &mut splitter, &sentence_tx)
@@ -655,6 +653,30 @@ async fn execute_reminder_tool(
     }
 }
 
+fn build_chat_request_body(
+    model: &str,
+    messages: &[Value],
+    tools: &Value,
+    enable_search: bool,
+    enable_thinking: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "modalities": ["text"],
+        "messages": messages,
+        "tools": tools,
+        "stream": true,
+        "enable_search": enable_search,
+        "enable_thinking": enable_thinking
+    });
+    if enable_search {
+        body["search_options"] = json!({
+            "search_strategy": "agent"
+        });
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +734,20 @@ mod tests {
         let cancelled =
             execute_reminder_tool(&store, "Tester", "cancel_reminder", r#"{"id":1}"#).await;
         assert!(cancelled.contains("\"cancelled\":true"));
+    }
+
+    #[test]
+    fn chat_request_sets_agent_search_strategy_when_search_enabled() {
+        let msgs = vec![json!({ "role": "user", "content": "hi" })];
+        let tools = json!([]);
+
+        let with_search = build_chat_request_body("qwen3.8-omni-flash", &msgs, &tools, true, false);
+        assert_eq!(with_search["enable_search"], true);
+        assert_eq!(with_search["search_options"]["search_strategy"], "agent");
+
+        let without_search =
+            build_chat_request_body("qwen3.8-omni-flash", &msgs, &tools, false, false);
+        assert_eq!(without_search["enable_search"], false);
+        assert!(without_search.get("search_options").is_none());
     }
 }
