@@ -1,0 +1,21 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Secrets and local runtime configuration
+.env
+.env.*
+!.env.example
+config.toml
+
+# Persistent data, models, and temporary release directories
+data/
+models/
+tmp/
+*.key
+*.db
+*.db-shm
+*.db-wal
+
+# OS metadata
+.DS_Store

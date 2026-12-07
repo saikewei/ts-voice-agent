@@ -1,0 +1,22 @@
+# Optional TOML configuration file (copy to config.toml if needed).
+# Environment variables (TS_*) override values defined here.
+
+server_address = "127.0.0.1:9987"
+# channel = "Default Channel"
+# channel_id = 1
+nickname = "小星"
+
+identity_path = "data/identity.key"
+identity_security_level = 8
+
+health_file = "/tmp/ts-voice-agent-healthy"
+health_max_age_secs = 30
+
+reconnect_initial_secs = 2
+reconnect_max_secs = 60
+decoder_idle_secs = 3
+
+echo_mode = true
+echo_max_secs = 3
+echo_silence_flush_ms = 700
+log_ts_commands = false
