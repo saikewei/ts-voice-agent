@@ -481,9 +481,12 @@ async fn run_session(
         }
     };
 
-    abort_active_turn(&mut active_turn);
-    let playback_owned = Arc::try_unwrap(playback).ok();
-    if let Some(pb) = playback_owned {
+    if let Some(handle) = active_turn.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    playback.stop();
+    if let Ok(pb) = Arc::try_unwrap(playback) {
         pb.shutdown().await;
     }
     exit_reason
@@ -636,40 +639,56 @@ fn spawn_ai_turn_task(
             enable_search: ai.state.switches.llm_enable_search.load(Ordering::Relaxed),
         };
 
-        let (sentence_tx, sentence_rx) = mpsc::unbounded_channel::<String>();
-        let tts_handle = ai.tts.as_ref().map(|tts| {
-            let tts = Arc::clone(tts);
-            let pb = Arc::clone(&playback);
-            let state = ai.state.clone();
-            tokio::spawn(async move {
-                let Some(pcm_tx) = pb.start_pcm_stream(tts.sample_rate(), "cosyvoice_reply") else {
-                    return Ok::<(), anyhow::Error>(());
-                };
-                state.set_activity(AgentActivity::Speaking);
-                tts.synthesize_stream(sentence_rx, pcm_tx).await
-            })
-        });
-
         let input_summary = match &input {
             TurnInput::Text(t) => t.clone(),
             TurnInput::AudioWavDataUri(_) => "语音输入".to_string(),
         };
 
+        let (sentence_tx, mut sentence_rx) = mpsc::unbounded_channel::<String>();
+        let tts_started = Arc::new(AtomicBool::new(false));
+        let tts_started_tool = Arc::clone(&tts_started);
         let pb_tool = Arc::clone(&playback);
         let thinking_frames = Arc::clone(&ai.thinking_chime.frames);
-        let llm_res = llm
-            .run_turn(input, meta, history, sentence_tx, move || {
-                pb_tool.play_chime(&thinking_frames, "thinking_chime");
-            })
-            .await;
 
-        let tts_res = match tts_handle {
-            Some(h) => match h.await {
-                Ok(res) => res,
-                Err(err) => Err(anyhow::anyhow!("TTS task failed: {err}")),
-            },
-            None => Ok(()),
+        let llm_fut = llm.run_turn(input, meta, history, sentence_tx, move || {
+            if !tts_started_tool.load(Ordering::SeqCst) {
+                pb_tool.play_chime(&thinking_frames, "thinking_chime");
+            }
+        });
+
+        let tts_opt = ai.tts.as_ref().map(Arc::clone);
+        let pb_tts = Arc::clone(&playback);
+        let state_tts = ai.state.clone();
+        let tts_fut = async move {
+            let Some(tts) = tts_opt else {
+                while sentence_rx.recv().await.is_some() {}
+                return Ok::<(), anyhow::Error>(());
+            };
+
+            let Some(first_sentence) = sentence_rx.recv().await else {
+                return Ok(());
+            };
+            tts_started.store(true, Ordering::SeqCst);
+
+            let Some(pcm_tx) = pb_tts.start_pcm_stream(tts.sample_rate(), "cosyvoice_reply") else {
+                return Ok(());
+            };
+            state_tts.set_activity(AgentActivity::Speaking);
+
+            let (fwd_tx, fwd_rx) = mpsc::unbounded_channel::<String>();
+            let _ = fwd_tx.send(first_sentence);
+            let forward_fut = async move {
+                while let Some(sentence) = sentence_rx.recv().await {
+                    if fwd_tx.send(sentence).is_err() {
+                        break;
+                    }
+                }
+            };
+            let (_, synth_res) = tokio::join!(forward_fut, tts.synthesize_stream(fwd_rx, pcm_tx));
+            synth_res
         };
+
+        let (llm_res, tts_res) = tokio::join!(llm_fut, tts_fut);
 
         match llm_res {
             Ok(outcome) => {
