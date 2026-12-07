@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -219,13 +219,12 @@ pub fn sanitize_spoken_text(input: &str) -> String {
         .to_string()
 }
 
-/// DashScope OpenAI-compatible client for `qwen3.8-omni-flash`.
+/// DashScope OpenAI-compatible Responses API client for `qwen3.8-omni-flash`.
 pub struct LlmClient {
     http: Client,
     api_key: String,
-    chat_url: String,
+    responses_url: String,
     model: String,
-    search_model: String,
     enable_thinking: bool,
     reminders: Arc<dyn ReminderStore>,
 }
@@ -245,9 +244,8 @@ impl LlmClient {
         Ok(Some(Self {
             http,
             api_key,
-            chat_url: cfg.dashscope_chat_url.clone(),
+            responses_url: cfg.dashscope_responses_url.clone(),
             model: cfg.dashscope_chat_model.clone(),
-            search_model: cfg.dashscope_search_model.clone(),
             enable_thinking: cfg.llm_enable_thinking,
             reminders,
         }))
@@ -269,12 +267,12 @@ impl LlmClient {
             meta.channel_members.join("、")
         };
 
-        let system_prompt = format!(
+        let instructions = format!(
             "你是语音频道里的语音AI助手“{}”。当前北京时间：{}（+08:00）。\n\
              当前对你说话的用户：{}\n\
              当前频道成员：{}\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储或联网能力。只要用户要求设置、查询或取消提醒，必须直接调用 create_reminder / list_reminders / cancel_reminder 工具（时间以当前北京时间为准）；只要涉及天气、新闻、股价、赛事、最新动态等实时信息且可用工具包含 web_search，必须先调用 web_search 工具。需要调用工具时直接发起工具调用，不要先输出文字，更严禁未调用工具就假装“已经设置好”。\n\
+             1. 你本身没有内置闹钟、提醒存储或实时信息能力。只要用户要求设置、查询或取消提醒，必须直接调用 create_reminder / list_reminders / cancel_reminder 工具（时间以当前北京时间为准），严禁未调用工具就口头假装“已经设置好”；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索。\n\
              2. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼（一般1到3句话），禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
              3. 在最终回复末尾可附带极简历史备忘标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于短期记忆。",
             meta.bot_nickname,
@@ -283,16 +281,14 @@ impl LlmClient {
             members_str
         );
 
-        let user_msg = match &input {
+        let user_item = match &input {
             TurnInput::AudioWavDataUri(data_uri) => json!({
                 "role": "user",
                 "content": [
                     {
                         "type": "input_audio",
-                        "input_audio": {
-                            "data": data_uri,
-                            "format": "wav"
-                        }
+                        "audio_url": data_uri,
+                        "format": "wav"
                     }
                 ]
             }),
@@ -302,31 +298,46 @@ impl LlmClient {
             }),
         };
 
-        let mut messages = Vec::with_capacity(2 + history.len());
-        messages.push(json!({ "role": "system", "content": system_prompt }));
-        messages.extend(history);
-        messages.push(user_msg);
+        let mut response_input = Vec::with_capacity(history.len() + 1);
+        response_input.extend(history);
+        response_input.push(user_item);
 
-        let tools = build_tools_schema(meta.enable_search);
+        let tools = build_responses_tools(meta.enable_search);
         let mut tools_used = Vec::new();
         let mut tool_notified = false;
         let mut splitter = SentenceSplitter::default();
 
-        for _round in 0..=MAX_TOOL_ROUNDS {
-            let body =
-                build_chat_request_body(&self.model, &messages, &tools, self.enable_thinking);
+        let mut notify_tool = || {
+            if !tool_notified {
+                on_tool_start();
+                tool_notified = true;
+            }
+        };
 
-            let round_res = self
-                .stream_completion_round(&body, Some(&mut splitter), Some(&sentence_tx))
-                .await?;
-            tracing::debug!(
-                finish_reason = ?round_res.finish_reason,
-                tool_calls = round_res.tool_calls.len(),
-                raw_len = round_res.raw_text.len(),
-                "completed LLM SSE round"
+        for _round in 0..=MAX_TOOL_ROUNDS {
+            let body = build_responses_request_body(
+                &self.model,
+                &instructions,
+                &response_input,
+                &tools,
+                self.enable_thinking,
             );
 
-            if round_res.tool_calls.is_empty() {
+            let round_res = self
+                .stream_responses_round(&body, &mut splitter, &sentence_tx, &mut notify_tool)
+                .await?;
+            tracing::debug!(
+                used_web_search = round_res.used_web_search,
+                function_calls = round_res.function_calls.len(),
+                raw_len = round_res.raw_text.len(),
+                "completed DashScope Responses SSE round"
+            );
+
+            if round_res.used_web_search && !tools_used.iter().any(|t| t == "web_search") {
+                tools_used.push("web_search".to_string());
+            }
+
+            if round_res.function_calls.is_empty() {
                 let (trailing, spoken_reply, memo) = splitter.finish();
                 if let Some(last) = trailing {
                     let _ = sentence_tx.send(last);
@@ -346,54 +357,24 @@ impl LlmClient {
                 });
             }
 
-            if !tool_notified {
-                on_tool_start();
-                tool_notified = true;
-            }
+            notify_tool();
 
-            let assistant_tool_calls: Vec<Value> = round_res
-                .tool_calls
-                .iter()
-                .map(|tc| {
-                    json!({
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": tc.arguments
-                        }
-                    })
-                })
-                .collect();
-
-            messages.push(json!({
-                "role": "assistant",
-                "content": if round_res.raw_text.is_empty() { Value::Null } else { Value::String(round_res.raw_text) },
-                "tool_calls": assistant_tool_calls
-            }));
-
-            for tc in round_res.tool_calls {
-                tools_used.push(tc.name.clone());
-                let result_json = if tc.name == "web_search" {
-                    let query = serde_json::from_str::<Value>(&tc.arguments)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("query")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_string())
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| tc.arguments.trim().to_string());
-                    self.execute_web_search(&query, &now_cst_str).await
-                } else {
-                    execute_reminder_tool(&self.reminders, &meta.speaker, &tc.name, &tc.arguments)
-                        .await
-                };
-                tracing::info!(tool = %tc.name, result = %result_json, "executed LLM tool call");
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": result_json
+            for fc in round_res.function_calls {
+                tools_used.push(fc.name.clone());
+                let result_json =
+                    execute_reminder_tool(&self.reminders, &meta.speaker, &fc.name, &fc.arguments)
+                        .await;
+                tracing::info!(tool = %fc.name, result = %result_json, "executed LLM function tool");
+                response_input.push(json!({
+                    "type": "function_call",
+                    "call_id": fc.call_id,
+                    "name": fc.name,
+                    "arguments": fc.arguments
+                }));
+                response_input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": fc.call_id,
+                    "output": result_json
                 }));
             }
         }
@@ -409,55 +390,36 @@ impl LlmClient {
         })
     }
 
-    async fn execute_web_search(&self, query: &str, now_cst_str: &str) -> String {
-        let query = query.trim();
-        if query.is_empty() {
-            return json!({ "error": "query is required" }).to_string();
-        }
-        let body = build_web_search_request_body(&self.search_model, query, now_cst_str);
-        match self.stream_completion_round(&body, None, None).await {
-            Ok(out) => json!({
-                "ok": true,
-                "query": query,
-                "summary": sanitize_spoken_text(&out.raw_text)
-            })
-            .to_string(),
-            Err(err) => {
-                tracing::warn!(error = %err, query, "web_search sub-request failed");
-                json!({ "error": err.to_string() }).to_string()
-            }
-        }
-    }
-
-    async fn stream_completion_round(
+    async fn stream_responses_round(
         &self,
         body: &Value,
-        mut splitter: Option<&mut SentenceSplitter>,
-        sentence_tx: Option<&mpsc::UnboundedSender<String>>,
+        splitter: &mut SentenceSplitter,
+        sentence_tx: &mpsc::UnboundedSender<String>,
+        on_tool_activity: &mut impl FnMut(),
     ) -> Result<RoundOutput> {
         let resp = self
             .http
-            .post(&self.chat_url)
+            .post(&self.responses_url)
             .bearer_auth(&self.api_key)
             .json(body)
             .send()
             .await
-            .context("failed to send request to DashScope chat completions")?;
+            .context("failed to send request to DashScope Responses API")?;
 
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            bail!("DashScope API returned HTTP {status}: {err_body}");
+            bail!("DashScope Responses API returned HTTP {status}: {err_body}");
         }
 
         let mut raw_text = String::new();
-        let mut tool_calls: BTreeMap<usize, AccumulatedToolCall> = BTreeMap::new();
-        let mut finish_reason: Option<String> = None;
+        let mut function_calls = Vec::new();
+        let mut used_web_search = false;
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.context("error reading DashScope SSE stream")?;
+            let chunk = chunk_res.context("error reading DashScope Responses SSE stream")?;
             byte_buf.extend_from_slice(&chunk);
 
             while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
@@ -467,13 +429,14 @@ impl LlmClient {
                     line_bytes.pop();
                 }
                 let line = String::from_utf8_lossy(&line_bytes);
-                process_sse_line(
+                process_responses_sse_line(
                     &line,
                     &mut raw_text,
-                    &mut tool_calls,
-                    &mut finish_reason,
-                    splitter.as_deref_mut(),
+                    &mut function_calls,
+                    &mut used_web_search,
+                    splitter,
                     sentence_tx,
+                    on_tool_activity,
                 )?;
             }
         }
@@ -484,35 +447,37 @@ impl LlmClient {
             }
             let trailing = String::from_utf8_lossy(&byte_buf);
             if !trailing.trim().is_empty() {
-                process_sse_line(
+                process_responses_sse_line(
                     trailing.trim(),
                     &mut raw_text,
-                    &mut tool_calls,
-                    &mut finish_reason,
+                    &mut function_calls,
+                    &mut used_web_search,
                     splitter,
                     sentence_tx,
+                    on_tool_activity,
                 )?;
             }
         }
 
         Ok(RoundOutput {
             raw_text,
-            tool_calls: tool_calls.into_values().collect(),
-            finish_reason,
+            function_calls,
+            used_web_search,
         })
     }
 }
 
-fn process_sse_line(
+fn process_responses_sse_line(
     line: &str,
     raw_text: &mut String,
-    tool_calls: &mut BTreeMap<usize, AccumulatedToolCall>,
-    finish_reason: &mut Option<String>,
-    mut splitter: Option<&mut SentenceSplitter>,
-    sentence_tx: Option<&mpsc::UnboundedSender<String>>,
+    function_calls: &mut Vec<FunctionCallItem>,
+    used_web_search: &mut bool,
+    splitter: &mut SentenceSplitter,
+    sentence_tx: &mpsc::UnboundedSender<String>,
+    on_tool_activity: &mut impl FnMut(),
 ) -> Result<()> {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(':') {
+    if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
         return Ok(());
     }
     let Some(data) = trimmed.strip_prefix("data:") else {
@@ -526,64 +491,78 @@ fn process_sse_line(
     let parsed: Value = match serde_json::from_str(payload) {
         Ok(v) => v,
         Err(err) => {
-            tracing::warn!(error = %err, payload, "ignoring malformed SSE JSON chunk");
+            tracing::warn!(error = %err, payload, "ignoring malformed Responses SSE JSON chunk");
             return Ok(());
         }
     };
 
-    let Some(choices) = parsed.get("choices").and_then(Value::as_array) else {
-        return Ok(());
-    };
-
-    for choice in choices {
-        if let Some(fr) = choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            *finish_reason = Some(fr.to_string());
-        }
-
-        let Some(container) = choice.get("delta").or_else(|| choice.get("message")) else {
-            continue;
-        };
-
-        if let Some(content) = container
-            .get("content")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            raw_text.push_str(content);
-            if let Some(sp) = splitter.as_deref_mut() {
-                for sentence in sp.push_chunk(content) {
-                    if let Some(tx) = sentence_tx {
-                        let _ = tx.send(sentence);
-                    }
+    let ev_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "response.output_text.delta" => {
+            if let Some(delta) = parsed
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                raw_text.push_str(delta);
+                for sentence in splitter.push_chunk(delta) {
+                    let _ = sentence_tx.send(sentence);
                 }
             }
         }
-
-        if let Some(calls) = container.get("tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                let idx = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let entry = tool_calls.entry(idx).or_default();
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    entry.id.push_str(id);
-                }
-                if let Some(func) = call.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        entry.name.push_str(name);
+        "response.web_search_call.in_progress" | "response.web_search_call.searching" => {
+            *used_web_search = true;
+            on_tool_activity();
+        }
+        "response.output_item.added" => {
+            if parsed
+                .get("item")
+                .and_then(|item| item.get("type"))
+                .and_then(Value::as_str)
+                == Some("web_search_call")
+            {
+                *used_web_search = true;
+                on_tool_activity();
+            }
+        }
+        "response.output_item.done" => {
+            if let Some(item) = parsed.get("item") {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("web_search_call") => {
+                        *used_web_search = true;
                     }
-                    if let Some(args) = func.get("arguments") {
-                        if let Some(s) = args.as_str() {
-                            entry.arguments.push_str(s);
-                        } else if !args.is_null() {
-                            entry.arguments.push_str(&args.to_string());
+                    Some("function_call") => {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let arguments = match item.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(other) if !other.is_null() => other.to_string(),
+                            _ => "{}".to_string(),
+                        };
+                        if !name.is_empty() {
+                            function_calls.push(FunctionCallItem {
+                                call_id,
+                                name,
+                                arguments,
+                            });
                         }
                     }
+                    _ => {}
                 }
             }
         }
+        "response.failed" | "error" => {
+            bail!("DashScope Responses API stream error: {payload}");
+        }
+        _ => {}
     }
 
     Ok(())
@@ -591,93 +570,68 @@ fn process_sse_line(
 
 struct RoundOutput {
     raw_text: String,
-    tool_calls: Vec<AccumulatedToolCall>,
-    finish_reason: Option<String>,
+    function_calls: Vec<FunctionCallItem>,
+    used_web_search: bool,
 }
 
-#[derive(Default)]
-struct AccumulatedToolCall {
-    id: String,
+struct FunctionCallItem {
+    call_id: String,
     name: String,
     arguments: String,
 }
 
-fn build_tools_schema(include_web_search: bool) -> Value {
-    let mut tools = vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "create_reminder",
-                "description": "创建一个定时提醒，到点后会在TS语音频道主动语音播报并发送频道文字消息。可使用 delay_seconds（几秒后）或 due_at（北京时间 YYYY-MM-DD HH:MM:SS）。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "content": {
-                            "type": "string",
-                            "description": "提醒事项内容，简短口语化"
-                        },
-                        "delay_seconds": {
-                            "type": "integer",
-                            "description": "多少秒后提醒，例如1分钟后为60"
-                        },
-                        "due_at": {
-                            "type": "string",
-                            "description": "北京时间目标时刻，格式 YYYY-MM-DD HH:MM 或 YYYY-MM-DD HH:MM:SS"
-                        }
-                    },
-                    "required": ["content"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_reminders",
-                "description": "列出当前所有未到期的待办提醒事项。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {}
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "cancel_reminder",
-                "description": "根据提醒编号取消一条待办提醒。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "id": {
-                            "type": "integer",
-                            "description": "提醒编号"
-                        }
-                    },
-                    "required": ["id"]
-                }
-            }
-        }),
-    ];
-
+fn build_responses_tools(include_web_search: bool) -> Value {
+    let mut tools = Vec::with_capacity(4);
     if include_web_search {
-        tools.push(json!({
-            "type": "function",
-            "function": {
-                "name": "web_search",
-                "description": "联网搜索实时信息（如天气、新闻、股价、比赛结果、最新事实等）。凡涉及最新或不确定信息必须先调用此工具。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "要搜索的简洁中文或英文问题/关键词"
-                        }
-                    },
-                    "required": ["query"]
-                }
-            }
-        }));
+        tools.push(json!({ "type": "web_search" }));
     }
+    tools.push(json!({
+        "type": "function",
+        "name": "create_reminder",
+        "description": "创建一个定时提醒，到点后会在TS语音频道主动语音播报并发送频道文字消息。可使用 delay_seconds（几秒后）或 due_at（北京时间 YYYY-MM-DD HH:MM:SS）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "提醒事项内容，简短口语化"
+                },
+                "delay_seconds": {
+                    "type": "integer",
+                    "description": "多少秒后提醒，例如1分钟后为60"
+                },
+                "due_at": {
+                    "type": "string",
+                    "description": "北京时间目标时刻，格式 YYYY-MM-DD HH:MM 或 YYYY-MM-DD HH:MM:SS"
+                }
+            },
+            "required": ["content"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "list_reminders",
+        "description": "列出当前所有未到期的待办提醒事项。",
+        "parameters": {
+            "type": "object",
+            "properties": {}
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "cancel_reminder",
+        "description": "根据提醒编号取消一条待办提醒。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "description": "提醒编号"
+                }
+            },
+            "required": ["id"]
+        }
+    }));
 
     Value::Array(tools)
 }
@@ -728,43 +682,26 @@ async fn execute_reminder_tool(
     }
 }
 
-fn build_chat_request_body(
+fn build_responses_request_body(
     model: &str,
-    messages: &[Value],
+    instructions: &str,
+    input: &[Value],
     tools: &Value,
     enable_thinking: bool,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "model": model,
-        "modalities": ["text"],
-        "messages": messages,
+        "instructions": instructions,
+        "input": input,
         "tools": tools,
         "tool_choice": "auto",
-        "temperature": 0.3,
-        "stream": true,
-        "enable_thinking": enable_thinking
-    })
-}
-
-fn build_web_search_request_body(model: &str, query: &str, now_cst_str: &str) -> Value {
-    let sys = format!(
-        "当前北京时间：{}（+08:00）。请基于联网搜索结果用不超过200字的纯文本给出准确、客观的实时事实摘要，不要输出Markdown或URL。",
-        now_cst_str
-    );
-    json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": sys },
-            { "role": "user", "content": query }
-        ],
-        "stream": true,
-        "enable_search": true,
-        "search_options": {
-            "search_strategy": "turbo",
-            "forced_search": true
-        },
-        "enable_thinking": false
-    })
+        "store": false,
+        "stream": true
+    });
+    if !enable_thinking {
+        body["reasoning"] = json!({ "effort": "none" });
+    }
+    body
 }
 
 #[cfg(test)]
@@ -827,68 +764,79 @@ mod tests {
     }
 
     #[test]
-    fn chat_and_web_search_request_bodies_respect_dashscope_constraints() {
-        let msgs = vec![json!({ "role": "user", "content": "hi" })];
-        let tools_with_search = build_tools_schema(true);
-        assert_eq!(tools_with_search.as_array().map(Vec::len), Some(4));
-        let tools_without_search = build_tools_schema(false);
+    fn responses_request_body_combines_web_search_and_function_tools() {
+        let input = vec![json!({ "role": "user", "content": "hi" })];
+        let tools_with_search = build_responses_tools(true);
+        let arr = tools_with_search.as_array().expect("tools array");
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["type"], "web_search");
+        assert_eq!(arr[1]["type"], "function");
+        assert_eq!(arr[1]["name"], "create_reminder");
+
+        let tools_without_search = build_responses_tools(false);
         assert_eq!(tools_without_search.as_array().map(Vec::len), Some(3));
 
-        let chat_body =
-            build_chat_request_body("qwen3.8-omni-flash", &msgs, &tools_with_search, false);
-        assert!(chat_body.get("tools").is_some());
-        assert_eq!(chat_body["tool_choice"], "auto");
-        assert!(chat_body.get("enable_search").is_none());
-        assert!(chat_body.get("search_options").is_none());
+        let no_think = build_responses_request_body(
+            "qwen3.8-omni-flash",
+            "system prompt",
+            &input,
+            &tools_with_search,
+            false,
+        );
+        assert_eq!(no_think["reasoning"]["effort"], "none");
+        assert_eq!(no_think["store"], false);
+        assert_eq!(no_think["stream"], true);
+        assert_eq!(no_think["tool_choice"], "auto");
 
-        let search_body =
-            build_web_search_request_body("qwen-flash", "北京今天天气", "2026-12-07 16:30:00");
-        assert!(search_body.get("tools").is_none());
-        assert_eq!(search_body["model"], "qwen-flash");
-        assert_eq!(search_body["enable_search"], true);
-        assert_eq!(search_body["search_options"]["search_strategy"], "turbo");
-        assert_eq!(search_body["search_options"]["forced_search"], true);
-        assert_eq!(search_body["enable_thinking"], false);
+        let with_think = build_responses_request_body(
+            "qwen3.8-omni-flash",
+            "system prompt",
+            &input,
+            &tools_with_search,
+            true,
+        );
+        assert!(with_think.get("reasoning").is_none());
     }
 
     #[test]
-    fn sse_parser_handles_null_fields_and_split_tool_calls() {
+    fn responses_sse_parser_handles_web_search_text_and_function_call() {
         let mut raw_text = String::new();
-        let mut tool_calls = BTreeMap::new();
-        let mut finish_reason = None;
+        let mut function_calls = Vec::new();
+        let mut used_web_search = false;
+        let mut splitter = SentenceSplitter::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut activity_count = 0usize;
+        let mut on_activity = || activity_count += 1;
 
-        let line1 = r#"data: {"choices":[{"delta":{"content":null,"tool_calls":[{"index":null,"id":"call_1","function":{"name":"create_reminder","arguments":"{\"content\":"}}]}}]}"#;
-        let line2 = r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"喝水\",\"delay_seconds\":60}"}}]},"finish_reason":"tool_calls"}]}"#;
-        process_sse_line(
-            line1,
-            &mut raw_text,
-            &mut tool_calls,
-            &mut finish_reason,
-            None,
-            None,
-        )
-        .unwrap();
-        process_sse_line(
-            line2,
-            &mut raw_text,
-            &mut tool_calls,
-            &mut finish_reason,
-            None,
-            None,
-        )
-        .unwrap();
+        let l1 = r#"data: {"type":"response.web_search_call.in_progress"}"#;
+        let l2 = r#"data: {"type":"response.output_text.delta","delta":"北京今天晴转多云。"}"#;
+        let l3 = r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"create_reminder","arguments":{"content":"喝水","delay_seconds":60}}}"#;
 
-        assert!(raw_text.is_empty());
-        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
-        assert_eq!(tool_calls.len(), 1);
-        let tc = &tool_calls[&0];
-        assert_eq!(tc.id, "call_1");
-        assert_eq!(tc.name, "create_reminder");
-        assert_eq!(tc.arguments, r#"{"content":"喝水","delay_seconds":60}"#);
+        for line in [l1, l2, l3] {
+            process_responses_sse_line(
+                line,
+                &mut raw_text,
+                &mut function_calls,
+                &mut used_web_search,
+                &mut splitter,
+                &tx,
+                &mut on_activity,
+            )
+            .unwrap();
+        }
+
+        assert!(used_web_search);
+        assert_eq!(activity_count, 1);
+        assert_eq!(raw_text, "北京今天晴转多云。");
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("北京今天晴转多云。"));
+        assert_eq!(function_calls.len(), 1);
+        assert_eq!(function_calls[0].call_id, "call_1");
+        assert_eq!(function_calls[0].name, "create_reminder");
+        assert!(function_calls[0].arguments.contains("喝水"));
     }
 
     #[tokio::test]
-    #[ignore = "hits live DashScope APIs; run manually with --ignored"]
+    #[ignore = "hits live DashScope Responses & TTS APIs; run manually with --ignored"]
     async fn live_dashscope_e2e_text_search_reminder_audio_and_tts() {
         use crate::audio::wav::pcm16_to_wav_data_uri;
         use crate::config::Config;
@@ -912,22 +860,7 @@ mod tests {
         };
         let mut failures: Vec<String> = Vec::new();
 
-        // 0. Direct execute_web_search verification.
-        let now_str = beijing_now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let raw_search = llm.execute_web_search("今天北京天气简况", &now_str).await;
-        println!("[0/5 web_search_raw] {raw_search}");
-        match serde_json::from_str::<Value>(&raw_search) {
-            Ok(parsed) => {
-                if parsed["ok"] != true || parsed["summary"].as_str().unwrap_or("").is_empty() {
-                    failures.push(format!(
-                        "0. execute_web_search returned non-ok: {raw_search}"
-                    ));
-                }
-            }
-            Err(err) => failures.push(format!("0. invalid JSON from execute_web_search: {err}")),
-        }
-
-        // 1. Plain text greeting.
+        // 1. Plain text greeting (combined web_search + reminder tools enabled).
         let (tx1, mut rx1) = mpsc::unbounded_channel();
         match llm
             .run_turn(
@@ -941,7 +874,7 @@ mod tests {
         {
             Ok(out1) => {
                 while rx1.recv().await.is_some() {}
-                println!("[1/5 text] reply={}", out1.spoken_reply);
+                println!("[1/6 text] reply={}", out1.spoken_reply);
                 if out1.spoken_reply.is_empty() {
                     failures.push("1. empty text reply".to_string());
                 }
@@ -949,13 +882,20 @@ mod tests {
             Err(err) => failures.push(format!("1. text greeting failed: {err}")),
         }
 
-        // 2. Reminder tool call against in-memory store.
+        // 2. Multi-turn context verification via Responses API input array.
+        let mut ctx = ConversationContext::new(60, 4);
+        ctx.push(
+            "Tester".to_string(),
+            "记住我叫阿星，我喜欢打羽毛球".to_string(),
+            "好呀阿星，我记住了。".to_string(),
+        );
+        let history = ctx.build_messages();
         let (tx2, mut rx2) = mpsc::unbounded_channel();
         match llm
             .run_turn(
-                TurnInput::Text("请帮我设置一个5分钟后的提醒，内容是测试喝水".to_string()),
+                TurnInput::Text("我刚才说我叫什么？".to_string()),
                 meta.clone(),
-                Vec::new(),
+                history,
                 tx2,
                 || {},
             )
@@ -963,33 +903,24 @@ mod tests {
         {
             Ok(out2) => {
                 while rx2.recv().await.is_some() {}
-                println!(
-                    "[2/5 reminder] tools={:?} reply={}",
-                    out2.tools_used, out2.spoken_reply
-                );
-                if !out2.tools_used.iter().any(|t| t == "create_reminder") {
+                println!("[2/6 context] reply={}", out2.spoken_reply);
+                if !out2.spoken_reply.contains("阿星") {
                     failures.push(format!(
-                        "2. expected create_reminder tool call, got {:?}, reply={}",
-                        out2.tools_used, out2.spoken_reply
+                        "2. multi-turn context forgot name: {}",
+                        out2.spoken_reply
                     ));
                 }
-                let pending = store.list_pending().await.expect("list_pending");
-                if pending.is_empty() {
-                    failures.push("2. expected >= 1 created reminder in store".to_string());
-                }
             }
-            Err(err) => failures.push(format!("2. reminder turn failed: {err}")),
+            Err(err) => failures.push(format!("2. multi-turn context failed: {err}")),
         }
 
-        // 3. Web search tool call routing to qwen-flash turbo search sub-request.
+        // 3. Built-in web_search in the same request + chime callback.
         let (tx3, mut rx3) = mpsc::unbounded_channel();
-        let called_tool_chime = Arc::new(AtomicBool::new(false));
-        let called_clone = Arc::clone(&called_tool_chime);
+        let called_search_chime = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called_search_chime);
         match llm
             .run_turn(
-                TurnInput::Text(
-                    "请调用web_search联网查一下今天北京的天气简况，用一句话回答".to_string(),
-                ),
+                TurnInput::Text("今天北京天气怎么样？一句话回答".to_string()),
                 meta.clone(),
                 Vec::new(),
                 tx3,
@@ -1000,35 +931,30 @@ mod tests {
             Ok(out3) => {
                 while rx3.recv().await.is_some() {}
                 println!(
-                    "[3/5 search] tools={:?} reply={}",
-                    out3.tools_used, out3.spoken_reply
+                    "[3/6 search] tools={:?} chime={} reply={}",
+                    out3.tools_used,
+                    called_search_chime.load(AtomicOrdering::SeqCst),
+                    out3.spoken_reply
                 );
                 if !out3.tools_used.iter().any(|t| t == "web_search") {
-                    failures.push(format!(
-                        "3. expected web_search tool call, got {:?}, reply={}",
-                        out3.tools_used, out3.spoken_reply
-                    ));
+                    failures.push(format!("3. expected web_search, got {:?}", out3.tools_used));
                 }
-                if !called_tool_chime.load(AtomicOrdering::SeqCst) {
-                    failures.push("3. expected on_tool_start callback".to_string());
+                if !called_search_chime.load(AtomicOrdering::SeqCst) {
+                    failures.push("3. expected thinking chime callback on web_search".to_string());
                 }
-                if out3.spoken_reply.is_empty() || out3.spoken_reply.contains("报错") {
-                    failures.push(format!("3. invalid search reply: {}", out3.spoken_reply));
+                if out3.spoken_reply.is_empty() {
+                    failures.push("3. empty search reply".to_string());
                 }
             }
-            Err(err) => failures.push(format!("3. web_search turn failed: {err}")),
+            Err(err) => failures.push(format!("3. native web_search turn failed: {err}")),
         }
 
-        // 4. Native audio WAV Data URI input turn.
-        let pcm_16k: Vec<i16> = (0..8000)
-            .map(|i| if i % 40 < 20 { 400 } else { -400 })
-            .collect();
-        let wav_uri = pcm16_to_wav_data_uri(&pcm_16k, 16_000);
+        // 4. Reminder function call round-trip.
         let (tx4, mut rx4) = mpsc::unbounded_channel();
         match llm
             .run_turn(
-                TurnInput::AudioWavDataUri(wav_uri),
-                meta,
+                TurnInput::Text("请帮我设置一个5分钟后的喝水提醒".to_string()),
+                meta.clone(),
                 Vec::new(),
                 tx4,
                 || {},
@@ -1037,15 +963,54 @@ mod tests {
         {
             Ok(out4) => {
                 while rx4.recv().await.is_some() {}
-                println!("[4/5 audio] reply={}", out4.spoken_reply);
-                if out4.spoken_reply.is_empty() {
-                    failures.push("4. empty audio reply".to_string());
+                println!(
+                    "[4/6 reminder] tools={:?} reply={}",
+                    out4.tools_used, out4.spoken_reply
+                );
+                if !out4.tools_used.iter().any(|t| t == "create_reminder") {
+                    failures.push(format!(
+                        "4. expected create_reminder, got {:?}, reply={}",
+                        out4.tools_used, out4.spoken_reply
+                    ));
+                }
+                let pending = store.list_pending().await.expect("list_pending");
+                if pending.len() != 1 {
+                    failures.push(format!(
+                        "4. expected 1 reminder in store, got {}",
+                        pending.len()
+                    ));
                 }
             }
-            Err(err) => failures.push(format!("4. audio WAV Data URI turn failed: {err}")),
+            Err(err) => failures.push(format!("4. reminder turn failed: {err}")),
         }
 
-        // 5. CosyVoice WebSocket streaming TTS.
+        // 5. Native audio WAV Data URI input via Responses API.
+        let pcm_16k: Vec<i16> = (0..8000)
+            .map(|i| if i % 40 < 20 { 400 } else { -400 })
+            .collect();
+        let wav_uri = pcm16_to_wav_data_uri(&pcm_16k, 16_000);
+        let (tx5, mut rx5) = mpsc::unbounded_channel();
+        match llm
+            .run_turn(
+                TurnInput::AudioWavDataUri(wav_uri),
+                meta,
+                Vec::new(),
+                tx5,
+                || {},
+            )
+            .await
+        {
+            Ok(out5) => {
+                while rx5.recv().await.is_some() {}
+                println!("[5/6 audio] reply={}", out5.spoken_reply);
+                if out5.spoken_reply.is_empty() {
+                    failures.push("5. empty audio reply".to_string());
+                }
+            }
+            Err(err) => failures.push(format!("5. audio WAV Data URI turn failed: {err}")),
+        }
+
+        // 6. CosyVoice WebSocket streaming TTS.
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(64);
         let collector = tokio::spawn(async move {
             let mut total_samples = 0usize;
@@ -1058,15 +1023,15 @@ mod tests {
             Ok(()) => {
                 let samples = collector.await.expect("collector join");
                 println!(
-                    "[5/5 tts] sample_rate={} samples={}",
+                    "[6/6 tts] sample_rate={} samples={}",
                     tts.sample_rate(),
                     samples
                 );
                 if samples == 0 {
-                    failures.push("5. expected > 0 CosyVoice PCM samples".to_string());
+                    failures.push("6. expected > 0 CosyVoice PCM samples".to_string());
                 }
             }
-            Err(err) => failures.push(format!("5. CosyVoice TTS synthesize_text failed: {err}")),
+            Err(err) => failures.push(format!("6. CosyVoice TTS synthesize_text failed: {err}")),
         }
 
         assert!(

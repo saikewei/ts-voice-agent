@@ -34,7 +34,6 @@ chime_on_whisper = true
 ort_num_threads = 1
 
 dashscope_chat_model = "qwen3.8-omni-flash"
-dashscope_search_model = "qwen-flash"
 llm_enable_search = true
 llm_enable_thinking = false
 llm_timeout_secs = 45
