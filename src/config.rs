@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-const DEFAULT_NICKNAME: &str = "小星";
+const DEFAULT_NICKNAME: &str = "小星助手";
 const DEFAULT_IDENTITY_PATH: &str = "data/identity.key";
 const DEFAULT_IDENTITY_SECURITY_LEVEL: u8 = 8;
 pub const DEFAULT_HEALTH_FILE: &str = "/tmp/ts-voice-agent-healthy";
@@ -204,8 +204,11 @@ impl Config {
         if self.server_address.trim().is_empty() {
             bail!("TS_SERVER_ADDRESS (or server_address in config.toml) must be set");
         }
-        if self.nickname.trim().is_empty() {
-            bail!("TS_NICKNAME must not be empty");
+        let nick_len = self.nickname.chars().count();
+        if !(3..=30).contains(&nick_len) {
+            bail!(
+                "TS_NICKNAME must be 3..=30 characters (TeamSpeak 3 requirement), got {nick_len}"
+            );
         }
         if self.decoder_idle_secs == 0 {
             bail!("TS_DECODER_IDLE_SECS must be >= 1");
@@ -324,5 +327,17 @@ mod tests {
         let env = HashMap::new();
         let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
         assert!(err.to_string().contains("TS_SERVER_ADDRESS"));
+    }
+
+    #[test]
+    fn rejects_short_nickname() {
+        let mut env = HashMap::new();
+        env.insert(
+            "TS_SERVER_ADDRESS".to_string(),
+            "ts.example.local:9987".to_string(),
+        );
+        env.insert("TS_NICKNAME".to_string(), "小星".to_string());
+        let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
+        assert!(err.to_string().contains("3..=30"));
     }
 }
