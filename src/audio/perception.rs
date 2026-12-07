@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use super::codec::OpusDecoder16k;
 use super::kws::{KwsEngine, VadEngine};
 use super::{DECODE_SAMPLE_RATE, FRAME_SAMPLES_16K};
 use crate::config::Config;
+use crate::state::RuntimeSwitches;
 
 const MAX_PLC_FRAMES: usize = 2;
 const LATE_PACKET_WINDOW: u16 = 50;
@@ -75,13 +76,11 @@ pub struct PerceptionHandle {
 impl PerceptionHandle {
     pub fn spawn(
         cfg: &Config,
+        switches: Arc<RuntimeSwitches>,
+        active_decoders: Arc<AtomicUsize>,
         playback_is_playing: Arc<AtomicBool>,
     ) -> Result<(Self, tokio_mpsc::UnboundedReceiver<PerceptionEvent>)> {
-        let kws = if cfg.wake_kws_enabled {
-            Some(KwsEngine::load(cfg)?)
-        } else {
-            None
-        };
+        let kws = Some(KwsEngine::load(cfg)?);
         let vad = VadEngine::load(cfg)?;
 
         let (in_tx, in_rx) = std_mpsc::sync_channel::<PerceptionInput>(256);
@@ -91,7 +90,16 @@ impl PerceptionHandle {
         let join = std::thread::Builder::new()
             .name("audio-perception".to_string())
             .spawn(move || {
-                run_worker(worker_cfg, kws, vad, playback_is_playing, in_rx, out_tx);
+                run_worker(
+                    worker_cfg,
+                    switches,
+                    active_decoders,
+                    kws,
+                    vad,
+                    playback_is_playing,
+                    in_rx,
+                    out_tx,
+                );
             })?;
 
         Ok((Self { tx: in_tx, join }, out_rx))
@@ -129,7 +137,6 @@ impl PerceptionHandle {
 }
 
 struct WorkerConfig {
-    wake_whisper_enabled: bool,
     idle_timeout: Duration,
     vad_min_silence: Duration,
     no_speech_timeout: Duration,
@@ -141,7 +148,6 @@ struct WorkerConfig {
 impl WorkerConfig {
     fn from_config(cfg: &Config) -> Self {
         Self {
-            wake_whisper_enabled: cfg.wake_whisper_enabled,
             idle_timeout: cfg.decoder_idle_timeout(),
             vad_min_silence: cfg.vad_min_silence_duration(),
             no_speech_timeout: cfg.wake_no_speech_timeout(),
@@ -174,6 +180,8 @@ struct RecordingSession {
 
 struct WorkerState {
     cfg: WorkerConfig,
+    switches: Arc<RuntimeSwitches>,
+    active_decoders: Arc<AtomicUsize>,
     kws: Option<KwsEngine>,
     vad: VadEngine,
     playback_is_playing: Arc<AtomicBool>,
@@ -184,8 +192,11 @@ struct WorkerState {
     silence_chunk: Vec<f32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     cfg: WorkerConfig,
+    switches: Arc<RuntimeSwitches>,
+    active_decoders: Arc<AtomicUsize>,
     kws: Option<KwsEngine>,
     vad: VadEngine,
     playback_is_playing: Arc<AtomicBool>,
@@ -194,6 +205,8 @@ fn run_worker(
 ) {
     let mut state = WorkerState {
         cfg,
+        switches,
+        active_decoders,
         kws,
         vad,
         playback_is_playing,
@@ -215,6 +228,7 @@ fn run_worker(
             Ok(PerceptionInput::Shutdown) => break,
             Ok(PerceptionInput::ResetAll) => {
                 state.slots.clear();
+                state.active_decoders.store(0, Ordering::Relaxed);
                 state.recording = None;
                 state.vad.reset();
             }
@@ -289,6 +303,8 @@ impl WorkerState {
                 last_seq_id: None,
                 last_packet_at: now,
             });
+            self.active_decoders
+                .store(self.slots.len(), Ordering::Relaxed);
             tracing::debug!(
                 client_id = client_id.0,
                 active_decoders = self.slots.len(),
@@ -336,7 +352,7 @@ impl WorkerState {
             .extend(decoded_pcm.iter().map(|&s| (s as f32) / 32768.0));
 
         // 1. VoiceWhisper direct wake path (also preempts playback or idle KWS).
-        if is_whisper && self.cfg.wake_whisper_enabled {
+        if is_whisper && self.switches.wake_whisper_enabled.load(Ordering::Relaxed) {
             let need_new_session = match &self.recording {
                 None => true,
                 Some(rec) => rec.client_id != client_id || rec.trigger != WakeTrigger::Whisper,
@@ -369,7 +385,8 @@ impl WorkerState {
         }
 
         // 3. Standby / playback-barge-in KWS spotting.
-        let detected_kw =
+        let kws_enabled = self.switches.wake_kws_enabled.load(Ordering::Relaxed);
+        let detected_kw = if kws_enabled {
             if let (Some(kws), Some(slot)) = (self.kws.as_ref(), self.slots.get_mut(&client_id)) {
                 if slot.kws_stream.is_none() {
                     slot.kws_stream = Some(kws.create_stream());
@@ -379,7 +396,10 @@ impl WorkerState {
                     .and_then(|stream| kws.process_pcm(stream, &self.pcm_f32_scratch))
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         if let Some(keyword) = detected_kw {
             self.start_recording(client_id, WakeTrigger::Keyword, Some(keyword), now, out_tx);
@@ -525,6 +545,8 @@ impl WorkerState {
 
         for cid in to_remove {
             self.slots.remove(&cid);
+            self.active_decoders
+                .store(self.slots.len(), Ordering::Relaxed);
             tracing::debug!(
                 client_id = cid.0,
                 active_decoders = self.slots.len(),

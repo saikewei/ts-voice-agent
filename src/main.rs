@@ -1,8 +1,12 @@
 mod audio;
 mod config;
 mod health;
+mod llm;
+mod reminder;
 mod smoke;
+mod state;
 mod ts3;
+mod tts;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,6 +45,7 @@ fn init_logging() {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     init_logging();
     let cli = Cli::parse();
 

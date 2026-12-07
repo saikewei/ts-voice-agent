@@ -1,44 +1,109 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::prelude::*;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-use tsclientlib::{ChannelId, ClientId, Connection, DisconnectOptions, Identity, StreamItem};
+use tsclientlib::messages::c2s::OutSendTextMessagePart;
+use tsclientlib::{
+    ChannelId, ClientId, Connection, DisconnectOptions, Identity, OutCommandExt, StreamItem,
+    TextMessageTargetMode,
+};
 use tsproto_packets::packets::{AudioData, OutPacket};
 
-use crate::audio::chime::{build_wake_chime, PreEncodedOpus};
+use crate::audio::chime::{build_thinking_chime, build_wake_chime, PreEncodedOpus};
 use crate::audio::perception::{PerceptionEvent, PerceptionHandle, WakeTrigger};
 use crate::audio::playback::PlaybackHandle;
+use crate::audio::wav::pcm16_to_wav_data_uri;
+use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 use crate::health;
+use crate::llm::{ConversationContext, LlmClient, TurnInput, TurnMetadata};
+use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
+use crate::state::{AgentActivity, AppState, ControlCommand, RuntimeSwitches};
 use crate::ts3::identity as ts_identity;
 use crate::ts3::tracker::ClientTracker;
+use crate::tts::cosyvoice::CosyVoiceTts;
+use crate::tts::TtsProvider;
 
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(500);
 const DISCONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+struct AiRuntime {
+    llm: Option<Arc<LlmClient>>,
+    tts: Option<Arc<dyn TtsProvider>>,
+    context: Arc<Mutex<ConversationContext>>,
+    thinking_chime: PreEncodedOpus,
+    wake_chime: PreEncodedOpus,
+    state: AppState,
+    bot_nickname: String,
+}
+
 /// Run the resilient TS3 client loop until SIGINT / SIGTERM.
 pub async fn run(cfg: Config) -> Result<()> {
     let mut identity =
         ts_identity::load_or_create(&cfg.identity_path, cfg.identity_security_level)?;
+    let uid = ts_identity::uid_string(&identity);
     tracing::info!(
-        uid = %ts_identity::uid_string(&identity),
+        uid = %uid,
         level = identity.level(),
         path = %cfg.identity_path.display(),
         "loaded TS3 identity"
     );
 
     let wake_chime = build_wake_chime()?;
+    let thinking_chime = build_thinking_chime()?;
+    let switches = Arc::new(RuntimeSwitches::from_config(&cfg));
+    let active_decoders = Arc::new(AtomicUsize::new(0));
     let playback_is_playing = Arc::new(AtomicBool::new(false));
-    let (perception, mut perception_rx) =
-        PerceptionHandle::spawn(&cfg, Arc::clone(&playback_is_playing))?;
+
+    let (perception, mut perception_rx) = PerceptionHandle::spawn(
+        &cfg,
+        Arc::clone(&switches),
+        Arc::clone(&active_decoders),
+        Arc::clone(&playback_is_playing),
+    )?;
+
+    let reminders = build_reminder_store(&cfg).await?;
+    let llm = LlmClient::new(&cfg, Arc::clone(&reminders))?.map(Arc::new);
+    let tts: Option<Arc<dyn TtsProvider>> =
+        CosyVoiceTts::new(&cfg).map(|p| Arc::new(p) as Arc<dyn TtsProvider>);
+
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(32);
+    let app_state = AppState::new(
+        &cfg,
+        uid,
+        Arc::clone(&switches),
+        Arc::clone(&active_decoders),
+        Arc::clone(&reminders),
+        llm.is_some(),
+        tts.is_some(),
+        control_tx,
+    );
+
+    let ai = Arc::new(AiRuntime {
+        llm,
+        tts,
+        context: Arc::new(Mutex::new(ConversationContext::new(
+            cfg.context_window_secs,
+            cfg.context_max_turns,
+        ))),
+        thinking_chime,
+        wake_chime,
+        state: app_state.clone(),
+        bot_nickname: cfg.nickname.clone(),
+    });
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(wait_for_shutdown_signal(shutdown_tx));
+
+    let (due_tx, mut due_rx) = mpsc::unbounded_channel::<Reminder>();
+    let scheduler_handle = spawn_reminder_scheduler(reminders, due_tx, shutdown_rx.clone());
 
     let mut backoff_secs = cfg.reconnect_initial_secs;
 
@@ -51,10 +116,12 @@ pub async fn run(cfg: Config) -> Result<()> {
         match run_session(
             &cfg,
             &mut identity,
-            &wake_chime,
+            &ai,
             &playback_is_playing,
             &perception,
             &mut perception_rx,
+            &mut due_rx,
+            &mut control_rx,
             &mut shutdown_rx,
         )
         .await
@@ -68,6 +135,8 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
         }
 
+        ai.state
+            .set_connected(false, String::new(), String::new(), Vec::new());
         perception.reset_all();
         while perception_rx.try_recv().is_ok() {}
         health::mark_disconnected(&cfg.health_file);
@@ -89,6 +158,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         backoff_secs = (backoff_secs * 2).min(cfg.reconnect_max_secs);
     }
 
+    let _ = scheduler_handle.await;
     perception.shutdown();
     health::mark_disconnected(&cfg.health_file);
     tracing::info!("ts-voice-agent exited cleanly");
@@ -100,13 +170,16 @@ enum SessionExit {
     Disconnected,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     cfg: &Config,
     identity: &mut Identity,
-    wake_chime: &PreEncodedOpus,
+    ai: &Arc<AiRuntime>,
     playback_is_playing: &Arc<AtomicBool>,
     perception: &PerceptionHandle,
     perception_rx: &mut mpsc::UnboundedReceiver<PerceptionEvent>,
+    due_rx: &mut mpsc::UnboundedReceiver<Reminder>,
+    control_rx: &mut mpsc::Receiver<ControlCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit> {
     let mut opts = Connection::build(cfg.server_address.clone())
@@ -133,16 +206,19 @@ async fn run_session(
     tracing::info!(
         address = %cfg.server_address,
         nickname = %cfg.nickname,
-        kws_enabled = cfg.wake_kws_enabled,
-        whisper_enabled = cfg.wake_whisper_enabled,
-        echo_mode = cfg.echo_mode,
+        llm_configured = ai.llm.is_some(),
+        tts_configured = ai.tts.is_some(),
+        reminder_backend = ai.state.reminders.backend_name(),
         "connecting to TeamSpeak 3 server"
     );
 
     let mut con = opts.connect()?;
 
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutPacket>(64);
-    let playback = PlaybackHandle::spawn(outbound_tx, Arc::clone(playback_is_playing));
+    let playback = Arc::new(PlaybackHandle::spawn(
+        outbound_tx,
+        Arc::clone(playback_is_playing),
+    ));
 
     let mut tracker = ClientTracker::new();
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING_INTERVAL);
@@ -150,11 +226,14 @@ async fn run_session(
 
     let mut is_connected = false;
     let mut last_health_refresh = Instant::now() - HEALTH_REFRESH_INTERVAL;
+    let mut active_turn: Option<JoinHandle<()>> = None;
 
     let exit_reason = loop {
         enum Action {
             Event(Option<std::result::Result<StreamItem, tsclientlib::Error>>),
             Perception(Option<PerceptionEvent>),
+            DueReminder(Option<Reminder>),
+            Control(Option<ControlCommand>),
             Outbound(Option<OutPacket>),
             Tick,
             Shutdown,
@@ -163,6 +242,8 @@ async fn run_session(
         let action = tokio::select! {
             ev = async { con.events().next().await } => Action::Event(ev),
             pe = perception_rx.recv() => Action::Perception(pe),
+            rem = due_rx.recv() => Action::DueReminder(rem),
+            ctrl = control_rx.recv() => Action::Control(ctrl),
             pkt = outbound_rx.recv() => Action::Outbound(pkt),
             _ = housekeeping.tick() => Action::Tick,
             res = shutdown_rx.changed() => {
@@ -177,6 +258,7 @@ async fn run_session(
         match action {
             Action::Shutdown => {
                 tracing::info!("shutdown signal received, disconnecting from TS3");
+                abort_active_turn(&mut active_turn);
                 playback.stop();
                 if let Err(err) = con.disconnect(DisconnectOptions::new()) {
                     tracing::warn!(error = %err, "failed to send TS3 disconnect packet");
@@ -204,12 +286,67 @@ async fn run_session(
                 break Ok(SessionExit::Disconnected);
             }
             Action::Perception(Some(pe)) => {
-                handle_perception_event(cfg, &tracker, wake_chime, &playback, pe);
+                handle_perception_event(ai, &tracker, &playback, &mut active_turn, pe);
             }
             Action::Perception(None) => {
                 tracing::error!("audio perception worker exited unexpectedly");
                 break Ok(SessionExit::Disconnected);
             }
+            Action::DueReminder(Some(rem)) => {
+                let text = format!("提醒时间到：{}。{}", rem.creator, rem.content);
+                tracing::info!(id = rem.id, creator = %rem.creator, content = %rem.content, "firing due reminder");
+                if is_connected {
+                    send_channel_text(
+                        &mut con,
+                        &format!("⏰ [{}] 提醒：{}", rem.creator, rem.content),
+                    );
+                }
+                abort_active_turn(&mut active_turn);
+                active_turn = Some(spawn_speak_task(
+                    Arc::clone(ai),
+                    Arc::clone(&playback),
+                    rem.creator,
+                    "reminder",
+                    text,
+                ));
+            }
+            Action::DueReminder(None) => {}
+            Action::Control(Some(ctrl)) => match ctrl {
+                ControlCommand::StopPlayback => {
+                    abort_active_turn(&mut active_turn);
+                    playback.stop();
+                    ai.state.set_activity(AgentActivity::Idle);
+                }
+                ControlCommand::SpeakText {
+                    text,
+                    send_channel_message,
+                } => {
+                    if send_channel_message && is_connected {
+                        send_channel_text(&mut con, &text);
+                    }
+                    abort_active_turn(&mut active_turn);
+                    active_turn = Some(spawn_speak_task(
+                        Arc::clone(ai),
+                        Arc::clone(&playback),
+                        "控制台".to_string(),
+                        "web_speak",
+                        text,
+                    ));
+                }
+                ControlCommand::AskText { speaker, text } => {
+                    abort_active_turn(&mut active_turn);
+                    let members = tracker.own_channel_members();
+                    active_turn = Some(spawn_ai_turn_task(
+                        Arc::clone(ai),
+                        Arc::clone(&playback),
+                        speaker,
+                        "web_ask".to_string(),
+                        members,
+                        TurnInput::Text(text),
+                    ));
+                }
+            },
+            Action::Control(None) => {}
             Action::Tick => {
                 if is_connected && last_health_refresh.elapsed() >= HEALTH_REFRESH_INTERVAL {
                     if let Err(err) = health::mark_connected(&cfg.health_file) {
@@ -229,6 +366,8 @@ async fn run_session(
                     if let Ok(state) = con.get_state() {
                         let first_connect = !is_connected;
                         tracker.handle_book_events(&events, state, !first_connect);
+                        let channel_name = tracker.own_channel_name(state);
+                        let members = tracker.own_channel_members();
                         if first_connect {
                             is_connected = true;
                             if let Err(err) = health::mark_connected(&cfg.health_file) {
@@ -236,9 +375,13 @@ async fn run_session(
                             }
                             last_health_refresh = Instant::now();
 
-                            let server_name = state.server.name.as_str();
-                            let channel_name = tracker.own_channel_name(state);
-                            let members = tracker.own_channel_members();
+                            let server_name = state.server.name.as_str().to_string();
+                            ai.state.set_connected(
+                                true,
+                                server_name.clone(),
+                                channel_name.clone(),
+                                members.clone(),
+                            );
                             tracing::info!(
                                 server = %server_name,
                                 channel = %channel_name,
@@ -246,6 +389,8 @@ async fn run_session(
                                 members = ?members,
                                 "event=ts_connected connected to TeamSpeak 3 server"
                             );
+                        } else {
+                            ai.state.update_members(channel_name, members);
                         }
                     }
                 }
@@ -271,9 +416,12 @@ async fn run_session(
                 StreamItem::DisconnectedTemporarily(reason) => {
                     is_connected = false;
                     health::mark_disconnected(&cfg.health_file);
+                    abort_active_turn(&mut active_turn);
                     playback.stop();
                     perception.reset_all();
                     tracker.clear();
+                    ai.state
+                        .set_connected(false, String::new(), String::new(), Vec::new());
                     tracing::warn!(
                         ?reason,
                         "temporarily disconnected from TS3; waiting for auto-reconnect"
@@ -315,15 +463,36 @@ async fn run_session(
         }
     };
 
-    playback.shutdown().await;
+    abort_active_turn(&mut active_turn);
+    let playback_owned = Arc::try_unwrap(playback).ok();
+    if let Some(pb) = playback_owned {
+        pb.shutdown().await;
+    }
     exit_reason
 }
 
+fn abort_active_turn(active_turn: &mut Option<JoinHandle<()>>) {
+    if let Some(handle) = active_turn.take() {
+        handle.abort();
+    }
+}
+
+fn send_channel_text(con: &mut Connection, message: &str) {
+    let msg = OutSendTextMessagePart {
+        target: TextMessageTargetMode::Channel,
+        target_client_id: None,
+        message: Cow::Borrowed(message),
+    };
+    if let Err(err) = msg.send(con) {
+        tracing::warn!(error = %err, "failed to send TS3 channel text message");
+    }
+}
+
 fn handle_perception_event(
-    cfg: &Config,
+    ai: &Arc<AiRuntime>,
     tracker: &ClientTracker,
-    wake_chime: &PreEncodedOpus,
-    playback: &PlaybackHandle,
+    playback: &Arc<PlaybackHandle>,
+    active_turn: &mut Option<JoinHandle<()>>,
     event: PerceptionEvent,
 ) {
     match event {
@@ -343,13 +512,16 @@ fn handle_perception_event(
                 "event=wake_triggered voice assistant activated"
             );
 
+            abort_active_turn(active_turn);
+            ai.state.set_activity(AgentActivity::Listening);
+
             let should_chime = match trigger {
-                WakeTrigger::Keyword => cfg.chime_on_wake,
-                WakeTrigger::Whisper => cfg.chime_on_whisper,
+                WakeTrigger::Keyword => ai.state.switches.chime_on_wake.load(Ordering::Relaxed),
+                WakeTrigger::Whisper => ai.state.switches.chime_on_whisper.load(Ordering::Relaxed),
             };
 
             if should_chime {
-                playback.play_chime(&wake_chime.frames, "wake_chime");
+                playback.play_chime(&ai.wake_chime.frames, "wake_chime");
             } else if interrupted_playback {
                 playback.stop();
             }
@@ -372,12 +544,33 @@ fn handle_perception_event(
                 "event=utterance_captured VAD utterance ready"
             );
 
-            if cfg.echo_mode {
-                playback.play_pcm_16k(pcm_16k, "phase2_vad_echo");
+            if ai.state.switches.echo_mode.load(Ordering::Relaxed) {
+                ai.state.set_activity(AgentActivity::Speaking);
+                playback.play_pcm_16k(pcm_16k, "echo");
+                ai.state.set_activity(AgentActivity::Idle);
+                return;
             }
+
+            let data_uri = pcm16_to_wav_data_uri(&pcm_16k, DECODE_SAMPLE_RATE as u32);
+            let members = tracker.own_channel_members();
+            let trigger_name = match trigger {
+                WakeTrigger::Keyword => "kws",
+                WakeTrigger::Whisper => "whisper",
+            };
+
+            abort_active_turn(active_turn);
+            *active_turn = Some(spawn_ai_turn_task(
+                Arc::clone(ai),
+                Arc::clone(playback),
+                nickname,
+                trigger_name.to_string(),
+                members,
+                TurnInput::AudioWavDataUri(data_uri),
+            ));
         }
         PerceptionEvent::RecordingCancelled { client_id, reason } => {
             let nickname = tracker.nickname(client_id);
+            ai.state.set_activity(AgentActivity::Idle);
             tracing::info!(
                 client_id = client_id.0,
                 nickname = %nickname,
@@ -386,6 +579,161 @@ fn handle_perception_event(
             );
         }
     }
+}
+
+fn spawn_ai_turn_task(
+    ai: Arc<AiRuntime>,
+    playback: Arc<PlaybackHandle>,
+    speaker: String,
+    trigger: String,
+    channel_members: Vec<String>,
+    input: TurnInput,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(llm) = &ai.llm else {
+            tracing::warn!("LLM turn requested but DASHSCOPE_API_KEY is unset");
+            ai.state.push_turn(
+                speaker,
+                &trigger,
+                "(未配置 DASHSCOPE_API_KEY)".to_string(),
+                String::new(),
+                Vec::new(),
+                Some("DASHSCOPE_API_KEY is unset".to_string()),
+            );
+            ai.state.set_activity(AgentActivity::Idle);
+            return;
+        };
+
+        ai.state.set_activity(AgentActivity::Thinking);
+
+        let history = ai
+            .context
+            .lock()
+            .expect("context lock poisoned")
+            .build_messages();
+        let meta = TurnMetadata {
+            speaker: speaker.clone(),
+            channel_members,
+            bot_nickname: ai.bot_nickname.clone(),
+            enable_search: ai.state.switches.llm_enable_search.load(Ordering::Relaxed),
+        };
+
+        let (sentence_tx, sentence_rx) = mpsc::unbounded_channel::<String>();
+        let tts_handle = ai.tts.as_ref().map(|tts| {
+            let tts = Arc::clone(tts);
+            let pb = Arc::clone(&playback);
+            let state = ai.state.clone();
+            tokio::spawn(async move {
+                let Some(pcm_tx) = pb.start_pcm_stream(tts.sample_rate(), "cosyvoice_reply") else {
+                    return Ok::<(), anyhow::Error>(());
+                };
+                state.set_activity(AgentActivity::Speaking);
+                tts.synthesize_stream(sentence_rx, pcm_tx).await
+            })
+        });
+
+        let input_summary = match &input {
+            TurnInput::Text(t) => t.clone(),
+            TurnInput::AudioWavDataUri(_) => "语音输入".to_string(),
+        };
+
+        let pb_tool = Arc::clone(&playback);
+        let thinking_frames = Arc::clone(&ai.thinking_chime.frames);
+        let llm_res = llm
+            .run_turn(input, meta, history, sentence_tx, move || {
+                pb_tool.play_chime(&thinking_frames, "thinking_chime");
+            })
+            .await;
+
+        let tts_res = match tts_handle {
+            Some(h) => match h.await {
+                Ok(res) => res,
+                Err(err) => Err(anyhow::anyhow!("TTS task failed: {err}")),
+            },
+            None => Ok(()),
+        };
+
+        match llm_res {
+            Ok(outcome) => {
+                tracing::info!(
+                    speaker = %speaker,
+                    tools = ?outcome.tools_used,
+                    reply = %outcome.spoken_reply,
+                    "completed AI turn"
+                );
+                if !outcome.spoken_reply.is_empty() {
+                    ai.context.lock().expect("context lock poisoned").push(
+                        speaker.clone(),
+                        outcome.user_memo.clone(),
+                        outcome.spoken_reply.clone(),
+                    );
+                }
+                let err_str = tts_res.err().map(|e| e.to_string());
+                if let Some(ref e) = err_str {
+                    tracing::warn!(error = %e, "TTS synthesis failed for AI reply");
+                }
+                ai.state.push_turn(
+                    speaker,
+                    &trigger,
+                    outcome.user_memo,
+                    outcome.spoken_reply,
+                    outcome.tools_used,
+                    err_str,
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "LLM turn failed");
+                ai.state.push_turn(
+                    speaker,
+                    &trigger,
+                    input_summary,
+                    String::new(),
+                    Vec::new(),
+                    Some(err.to_string()),
+                );
+            }
+        }
+
+        ai.state.set_activity(AgentActivity::Idle);
+    })
+}
+
+fn spawn_speak_task(
+    ai: Arc<AiRuntime>,
+    playback: Arc<PlaybackHandle>,
+    speaker: String,
+    trigger: &'static str,
+    text: String,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(tts) = &ai.tts else {
+            playback.play_chime(&ai.wake_chime.frames, "fallback_chime");
+            ai.state.push_turn(
+                speaker,
+                trigger,
+                text.clone(),
+                text,
+                Vec::new(),
+                Some("TTS unavailable (DASHSCOPE_API_KEY unset)".to_string()),
+            );
+            return;
+        };
+
+        ai.state.set_activity(AgentActivity::Speaking);
+        let Some(pcm_tx) = playback.start_pcm_stream(tts.sample_rate(), trigger) else {
+            ai.state.set_activity(AgentActivity::Idle);
+            return;
+        };
+
+        let res = tts.synthesize_text(&text, pcm_tx).await;
+        let err_str = res.err().map(|e| {
+            tracing::warn!(error = %e, trigger, "TTS speak failed");
+            e.to_string()
+        });
+        ai.state
+            .push_turn(speaker, trigger, text.clone(), text, Vec::new(), err_str);
+        ai.state.set_activity(AgentActivity::Idle);
+    })
 }
 
 async fn wait_for_shutdown_signal(shutdown_tx: watch::Sender<bool>) {

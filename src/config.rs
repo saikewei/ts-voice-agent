@@ -15,7 +15,7 @@ pub const DEFAULT_HEALTH_MAX_AGE_SECS: u64 = 30;
 const DEFAULT_RECONNECT_INITIAL_SECS: u64 = 2;
 const DEFAULT_RECONNECT_MAX_SECS: u64 = 60;
 const DEFAULT_DECODER_IDLE_SECS: u64 = 3;
-const DEFAULT_ECHO_MODE: bool = true;
+const DEFAULT_ECHO_MODE: bool = false;
 const DEFAULT_ECHO_MAX_SECS: u64 = 3;
 const DEFAULT_ECHO_SILENCE_FLUSH_MS: u64 = 700;
 
@@ -33,7 +33,28 @@ const DEFAULT_WAKE_NO_SPEECH_TIMEOUT_MS: u64 = 4_000;
 const DEFAULT_WHISPER_EOS_GRACE_MS: u64 = 350;
 const DEFAULT_ORT_NUM_THREADS: i32 = 1;
 
-/// Runtime configuration loaded from optional TOML file and `TS_*` env vars.
+const DEFAULT_DASHSCOPE_CHAT_URL: &str =
+    "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+const DEFAULT_DASHSCOPE_CHAT_MODEL: &str = "qwen3.8-omni-flash";
+const DEFAULT_LLM_TIMEOUT_SECS: u64 = 45;
+const DEFAULT_CONTEXT_WINDOW_SECS: u64 = 60;
+const DEFAULT_CONTEXT_MAX_TURNS: usize = 6;
+
+const DEFAULT_TTS_WS_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
+const DEFAULT_TTS_MODEL: &str = "cosyvoice-v2";
+const DEFAULT_TTS_VOICE: &str = "longxiaochun_v2";
+const DEFAULT_TTS_SAMPLE_RATE: u32 = 48_000;
+const DEFAULT_TTS_VOLUME: u8 = 50;
+const DEFAULT_TTS_RATE: f32 = 1.0;
+
+const DEFAULT_REMINDER_STORE: &str = "auto";
+const DEFAULT_REDIS_PORT: u16 = 6379;
+const DEFAULT_REDIS_DB: i64 = 3;
+const DEFAULT_REDIS_KEY_PREFIX: &str = "ts_voice_agent";
+
+const DEFAULT_WEB_LISTEN: &str = "127.0.0.1:8095";
+
+/// Runtime configuration loaded from optional TOML file and environment variables.
 #[derive(Clone)]
 pub struct Config {
     pub server_address: String,
@@ -71,6 +92,29 @@ pub struct Config {
     pub chime_on_wake: bool,
     pub chime_on_whisper: bool,
     pub ort_num_threads: i32,
+    pub dashscope_api_key: Option<String>,
+    pub dashscope_chat_url: String,
+    pub dashscope_chat_model: String,
+    pub llm_enable_search: bool,
+    pub llm_enable_thinking: bool,
+    pub llm_timeout_secs: u64,
+    pub context_window_secs: u64,
+    pub context_max_turns: usize,
+    pub tts_ws_url: String,
+    pub tts_model: String,
+    pub tts_voice: String,
+    pub tts_sample_rate: u32,
+    pub tts_volume: u8,
+    pub tts_rate: f32,
+    pub reminder_store: String,
+    pub redis_host: Option<String>,
+    pub redis_port: u16,
+    pub redis_password: Option<String>,
+    pub redis_db: i64,
+    pub redis_key_prefix: String,
+    pub web_enabled: bool,
+    pub web_listen: String,
+    pub web_token: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -117,6 +161,35 @@ impl fmt::Debug for Config {
             .field("chime_on_wake", &self.chime_on_wake)
             .field("chime_on_whisper", &self.chime_on_whisper)
             .field("ort_num_threads", &self.ort_num_threads)
+            .field(
+                "dashscope_api_key",
+                &self.dashscope_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("dashscope_chat_url", &self.dashscope_chat_url)
+            .field("dashscope_chat_model", &self.dashscope_chat_model)
+            .field("llm_enable_search", &self.llm_enable_search)
+            .field("llm_enable_thinking", &self.llm_enable_thinking)
+            .field("llm_timeout_secs", &self.llm_timeout_secs)
+            .field("context_window_secs", &self.context_window_secs)
+            .field("context_max_turns", &self.context_max_turns)
+            .field("tts_ws_url", &self.tts_ws_url)
+            .field("tts_model", &self.tts_model)
+            .field("tts_voice", &self.tts_voice)
+            .field("tts_sample_rate", &self.tts_sample_rate)
+            .field("tts_volume", &self.tts_volume)
+            .field("tts_rate", &self.tts_rate)
+            .field("reminder_store", &self.reminder_store)
+            .field("redis_host", &self.redis_host)
+            .field("redis_port", &self.redis_port)
+            .field(
+                "redis_password",
+                &self.redis_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("redis_db", &self.redis_db)
+            .field("redis_key_prefix", &self.redis_key_prefix)
+            .field("web_enabled", &self.web_enabled)
+            .field("web_listen", &self.web_listen)
+            .field("web_token", &self.web_token.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -159,6 +232,29 @@ struct FileConfig {
     chime_on_wake: Option<bool>,
     chime_on_whisper: Option<bool>,
     ort_num_threads: Option<i32>,
+    dashscope_api_key: Option<String>,
+    dashscope_chat_url: Option<String>,
+    dashscope_chat_model: Option<String>,
+    llm_enable_search: Option<bool>,
+    llm_enable_thinking: Option<bool>,
+    llm_timeout_secs: Option<u64>,
+    context_window_secs: Option<u64>,
+    context_max_turns: Option<usize>,
+    tts_ws_url: Option<String>,
+    tts_model: Option<String>,
+    tts_voice: Option<String>,
+    tts_sample_rate: Option<u32>,
+    tts_volume: Option<u8>,
+    tts_rate: Option<f32>,
+    reminder_store: Option<String>,
+    redis_host: Option<String>,
+    redis_port: Option<u16>,
+    redis_password: Option<String>,
+    redis_db: Option<i64>,
+    redis_key_prefix: Option<String>,
+    web_enabled: Option<bool>,
+    web_listen: Option<String>,
+    web_token: Option<String>,
 }
 
 trait EnvLookup {
@@ -318,6 +414,68 @@ impl Config {
             ort_num_threads: parse_env(env, "ORT_NUM_THREADS")?
                 .or(file.ort_num_threads)
                 .unwrap_or(DEFAULT_ORT_NUM_THREADS),
+            dashscope_api_key: non_empty_env(env, "DASHSCOPE_API_KEY").or(file.dashscope_api_key),
+            dashscope_chat_url: non_empty_env(env, "DASHSCOPE_CHAT_URL")
+                .or(file.dashscope_chat_url)
+                .unwrap_or_else(|| DEFAULT_DASHSCOPE_CHAT_URL.to_string()),
+            dashscope_chat_model: non_empty_env(env, "DASHSCOPE_CHAT_MODEL")
+                .or(file.dashscope_chat_model)
+                .unwrap_or_else(|| DEFAULT_DASHSCOPE_CHAT_MODEL.to_string()),
+            llm_enable_search: parse_bool_env(env, "TS_LLM_ENABLE_SEARCH")?
+                .or(file.llm_enable_search)
+                .unwrap_or(true),
+            llm_enable_thinking: parse_bool_env(env, "TS_LLM_ENABLE_THINKING")?
+                .or(file.llm_enable_thinking)
+                .unwrap_or(false),
+            llm_timeout_secs: parse_env(env, "TS_LLM_TIMEOUT_SECS")?
+                .or(file.llm_timeout_secs)
+                .unwrap_or(DEFAULT_LLM_TIMEOUT_SECS),
+            context_window_secs: parse_env(env, "TS_CONTEXT_WINDOW_SECS")?
+                .or(file.context_window_secs)
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW_SECS),
+            context_max_turns: parse_env(env, "TS_CONTEXT_MAX_TURNS")?
+                .or(file.context_max_turns)
+                .unwrap_or(DEFAULT_CONTEXT_MAX_TURNS),
+            tts_ws_url: non_empty_env(env, "DASHSCOPE_TTS_WS_URL")
+                .or(file.tts_ws_url)
+                .unwrap_or_else(|| DEFAULT_TTS_WS_URL.to_string()),
+            tts_model: non_empty_env(env, "DASHSCOPE_TTS_MODEL")
+                .or(file.tts_model)
+                .unwrap_or_else(|| DEFAULT_TTS_MODEL.to_string()),
+            tts_voice: non_empty_env(env, "DASHSCOPE_TTS_VOICE")
+                .or(file.tts_voice)
+                .unwrap_or_else(|| DEFAULT_TTS_VOICE.to_string()),
+            tts_sample_rate: parse_env(env, "DASHSCOPE_TTS_SAMPLE_RATE")?
+                .or(file.tts_sample_rate)
+                .unwrap_or(DEFAULT_TTS_SAMPLE_RATE),
+            tts_volume: parse_env(env, "DASHSCOPE_TTS_VOLUME")?
+                .or(file.tts_volume)
+                .unwrap_or(DEFAULT_TTS_VOLUME),
+            tts_rate: parse_env(env, "DASHSCOPE_TTS_RATE")?
+                .or(file.tts_rate)
+                .unwrap_or(DEFAULT_TTS_RATE),
+            reminder_store: non_empty_env(env, "TS_REMINDER_STORE")
+                .or(file.reminder_store)
+                .unwrap_or_else(|| DEFAULT_REMINDER_STORE.to_string())
+                .to_ascii_lowercase(),
+            redis_host: non_empty_env(env, "REDIS_HOST").or(file.redis_host),
+            redis_port: parse_env(env, "REDIS_PORT")?
+                .or(file.redis_port)
+                .unwrap_or(DEFAULT_REDIS_PORT),
+            redis_password: non_empty_env(env, "REDIS_PASSWORD").or(file.redis_password),
+            redis_db: parse_env(env, "REDIS_DB")?
+                .or(file.redis_db)
+                .unwrap_or(DEFAULT_REDIS_DB),
+            redis_key_prefix: non_empty_env(env, "REDIS_KEY_PREFIX")
+                .or(file.redis_key_prefix)
+                .unwrap_or_else(|| DEFAULT_REDIS_KEY_PREFIX.to_string()),
+            web_enabled: parse_bool_env(env, "TS_WEB_ENABLED")?
+                .or(file.web_enabled)
+                .unwrap_or(true),
+            web_listen: non_empty_env(env, "TS_WEB_LISTEN")
+                .or(file.web_listen)
+                .unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_string()),
+            web_token: non_empty_env(env, "TS_WEB_TOKEN").or(file.web_token),
         };
 
         cfg.validate()?;
@@ -369,6 +527,37 @@ impl Config {
         }
         if self.ort_num_threads < 1 {
             bail!("ORT_NUM_THREADS must be >= 1");
+        }
+        if self.llm_timeout_secs == 0 {
+            bail!("TS_LLM_TIMEOUT_SECS must be >= 1");
+        }
+        if !matches!(
+            self.tts_sample_rate,
+            8_000 | 16_000 | 22_050 | 24_000 | 44_100 | 48_000
+        ) {
+            bail!(
+                "DASHSCOPE_TTS_SAMPLE_RATE must be one of 8000/16000/22050/24000/44100/48000, got {}",
+                self.tts_sample_rate
+            );
+        }
+        if self.tts_volume > 100 {
+            bail!("DASHSCOPE_TTS_VOLUME must be <= 100");
+        }
+        if !(0.5..=2.0).contains(&self.tts_rate) {
+            bail!("DASHSCOPE_TTS_RATE must be in 0.5..=2.0");
+        }
+        match self.reminder_store.as_str() {
+            "auto" | "redis" | "memory" => {}
+            other => bail!("TS_REMINDER_STORE must be auto, redis, or memory (got {other})"),
+        }
+        if self.reminder_store == "redis" && self.redis_host.is_none() {
+            bail!("REDIS_HOST must be set when TS_REMINDER_STORE=redis");
+        }
+        if self.web_enabled {
+            let _: std::net::SocketAddr = self
+                .web_listen
+                .parse()
+                .with_context(|| format!("invalid TS_WEB_LISTEN address: {}", self.web_listen))?;
         }
         Ok(())
     }
@@ -460,7 +649,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_overrides_file_and_debug_masks_passwords() {
+    fn env_overrides_file_and_debug_masks_secrets() {
         let file_cfg: FileConfig = toml::from_str(
             r#"
             server_address = "ts.from-file.local:9987"
@@ -481,14 +670,17 @@ mod tests {
             "TS_CHANNEL_PASSWORD".to_string(),
             "chan-secret-password".to_string(),
         );
-        env.insert("TS_ECHO_MODE".to_string(), "false".to_string());
+        env.insert("DASHSCOPE_API_KEY".to_string(), "sk-secret-key".to_string());
+        env.insert("REDIS_PASSWORD".to_string(), "redis-secret-pw".to_string());
+        env.insert("TS_WEB_TOKEN".to_string(), "web-secret-tok".to_string());
+        env.insert("TS_ECHO_MODE".to_string(), "true".to_string());
         env.insert("TS_WAKE_KWS_ENABLED".to_string(), "false".to_string());
 
         let cfg = Config::from_sources(file_cfg, &env).unwrap();
         assert_eq!(cfg.server_address, "ts.from-env.local:9987");
         assert_eq!(cfg.channel.as_deref(), Some("Lobby"));
         assert_eq!(cfg.echo_max_secs, 5);
-        assert!(!cfg.echo_mode);
+        assert!(cfg.echo_mode);
         assert!(!cfg.wake_kws_enabled);
         assert!(cfg.wake_whisper_enabled);
         assert_eq!(cfg.vad_min_silence_ms, 1400);
@@ -496,6 +688,9 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("file-secret-password"));
         assert!(!dbg.contains("chan-secret-password"));
+        assert!(!dbg.contains("sk-secret-key"));
+        assert!(!dbg.contains("redis-secret-pw"));
+        assert!(!dbg.contains("web-secret-tok"));
         assert!(dbg.contains("[REDACTED]"));
     }
 
@@ -529,5 +724,17 @@ mod tests {
         env.insert("TS_WAKE_WHISPER_ENABLED".to_string(), "false".to_string());
         let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
         assert!(err.to_string().contains("wake mode"));
+    }
+
+    #[test]
+    fn rejects_redis_mode_without_host() {
+        let mut env = HashMap::new();
+        env.insert(
+            "TS_SERVER_ADDRESS".to_string(),
+            "ts.example.local:9987".to_string(),
+        );
+        env.insert("TS_REMINDER_STORE".to_string(), "redis".to_string());
+        let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
+        assert!(err.to_string().contains("REDIS_HOST"));
     }
 }

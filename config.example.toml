@@ -1,5 +1,5 @@
 # Optional TOML configuration file (copy to config.toml if needed).
-# Environment variables (TS_*) override values defined here.
+# Environment variables (TS_* / DASHSCOPE_* / REDIS_*) override values defined here.
 
 server_address = "127.0.0.1:9987"
 # channel = "Default Channel"
@@ -33,5 +33,26 @@ chime_on_wake = true
 chime_on_whisper = true
 ort_num_threads = 1
 
-echo_mode = true
+dashscope_chat_model = "qwen3.8-omni-flash"
+llm_enable_search = true
+llm_enable_thinking = false
+llm_timeout_secs = 45
+context_window_secs = 60
+context_max_turns = 6
+
+tts_model = "cosyvoice-v2"
+tts_voice = "longxiaochun_v2"
+tts_sample_rate = 48000
+tts_volume = 50
+tts_rate = 1.0
+
+reminder_store = "auto"
+redis_port = 6379
+redis_db = 3
+redis_key_prefix = "ts_voice_agent"
+
+web_enabled = true
+web_listen = "127.0.0.1:8095"
+
+echo_mode = false
 log_ts_commands = false
