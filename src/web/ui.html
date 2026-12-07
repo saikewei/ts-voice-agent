@@ -1,384 +1,1964 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TS 语音助理控制台</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>小爱同学 · TS3 语音助手控制台</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --border: #334155;
-      --text: #e2e8f0;
-      --muted: #94a3b8;
+      color-scheme: dark;
+      --bg-base: #090b10;
+      --bg-elevated: #0e121c;
+      --surface: rgba(17, 22, 34, 0.86);
+      --surface-solid: #111622;
+      --surface-soft: rgba(255, 255, 255, 0.03);
+      --surface-hover: rgba(255, 255, 255, 0.06);
+      --border: rgba(148, 163, 184, 0.14);
+      --border-strong: rgba(148, 163, 184, 0.26);
+      --text: #eef2f9;
+      --text-muted: #93a1b8;
+      --text-dim: #64748b;
       --accent: #38bdf8;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --danger: #ef4444;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --indigo: #818cf8;
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.15);
+      --radius-lg: 14px;
+      --radius-md: 10px;
+      --radius-sm: 8px;
+      --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.34);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
-    * { box-sizing: border-box; }
-    body {
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
       margin: 0;
-      padding: 20px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      padding: 0;
+      min-height: 100%;
+      background-color: var(--bg-base);
+      background-image:
+        radial-gradient(ellipse 80% 50% at 15% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
+        radial-gradient(ellipse 65% 45% at 90% 0%, rgba(129, 140, 248, 0.10), transparent 55%);
       color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
-    .header {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px 20px;
+
+    /* Custom Scrollbars */
+    ::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.24);
+      border-radius: 999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(148, 163, 184, 0.4);
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+    .tnum {
+      font-variant-numeric: tabular-nums;
+    }
+    .hidden {
+      display: none !important;
+    }
+
+    /* Sticky Glass Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(9, 11, 16, 0.78);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 12px 20px;
       display: flex;
-      flex-wrap: wrap;
+      align-items: center;
       justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
       align-items: center;
       gap: 12px;
+      min-width: 0;
     }
-    .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); display: inline-block; }
-    .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-    .pill {
-      font-size: 12px; padding: 3px 10px; border-radius: 999px;
-      background: #0f172a; border: 1px solid var(--border); color: var(--muted);
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(129, 140, 248, 0.2));
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--accent);
+      flex-shrink: 0;
     }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
-    .card {
-      background: var(--card);
+    .brand-text h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 1px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 480px;
+    }
+
+    .conn-pill, .activity-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
+      background: var(--surface-soft);
+      color: var(--text-muted);
+    }
+    .conn-pill.online {
+      border-color: rgba(52, 211, 153, 0.35);
+      background: var(--green-soft);
+      color: #a7f3d0;
+    }
+    .conn-pill.offline {
+      border-color: rgba(251, 113, 133, 0.35);
+      background: var(--rose-soft);
+      color: #fecdd3;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-dim);
+      flex-shrink: 0;
+    }
+    .conn-pill.online .dot {
+      background: var(--green);
+      box-shadow: 0 0 8px rgba(52, 211, 153, 0.8);
+    }
+    .conn-pill.offline .dot {
+      background: var(--rose);
+      box-shadow: 0 0 8px rgba(251, 113, 133, 0.7);
+    }
+
+    /* Activity equalizer */
+    .activity-pill[data-state="idle"] {
+      color: var(--text-muted);
+    }
+    .activity-pill[data-state="listening"] {
+      border-color: rgba(56, 189, 248, 0.35);
+      background: var(--accent-soft);
+      color: #bae6fd;
+    }
+    .activity-pill[data-state="thinking"] {
+      border-color: rgba(251, 191, 36, 0.35);
+      background: var(--amber-soft);
+      color: #fde68a;
+    }
+    .activity-pill[data-state="speaking"] {
+      border-color: rgba(52, 211, 153, 0.4);
+      background: var(--green-soft);
+      color: #a7f3d0;
+    }
+    .eq-bars {
+      display: inline-flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 11px;
+    }
+    .eq-bars i {
+      display: block;
+      width: 2.5px;
+      height: 4px;
+      border-radius: 2px;
+      background: currentColor;
+      transition: height 0.2s ease;
+    }
+    .activity-pill[data-state="speaking"] .eq-bars i {
+      animation: eqBounce 0.75s ease-in-out infinite;
+    }
+    .activity-pill[data-state="speaking"] .eq-bars i:nth-child(2) { animation-delay: 0.15s; }
+    .activity-pill[data-state="speaking"] .eq-bars i:nth-child(3) { animation-delay: 0.3s; }
+    .activity-pill[data-state="listening"] .eq-bars i:nth-child(2) { height: 8px; }
+    .activity-pill[data-state="thinking"] .eq-bars i {
+      animation: eqPulse 1.1s ease-in-out infinite;
+    }
+    @keyframes eqBounce {
+      0%, 100% { height: 3px; }
+      50% { height: 11px; }
+    }
+    @keyframes eqPulse {
+      0%, 100% { opacity: 0.35; height: 5px; }
+      50% { opacity: 1; height: 8px; }
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.16s ease, border-color 0.16s ease, transform 0.08s ease, opacity 0.16s ease;
+      white-space: nowrap;
+      font-family: inherit;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-sm {
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #0ea5e9, #38bdf8);
+      border-color: rgba(56, 189, 248, 0.6);
+      color: #06131f;
+      font-weight: 650;
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, #38bdf8, #7dd3fc);
+      border-color: #7dd3fc;
+    }
+    .btn-danger {
+      background: rgba(251, 113, 133, 0.14);
+      border-color: rgba(251, 113, 133, 0.38);
+      color: #fecdd3;
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(251, 113, 133, 0.24);
+      border-color: rgba(251, 113, 133, 0.6);
+    }
+    .btn-amber {
+      background: var(--amber-soft);
+      border-color: rgba(251, 191, 36, 0.38);
+      color: #fde68a;
+    }
+    .btn-amber:hover:not(:disabled) {
+      background: rgba(251, 191, 36, 0.24);
+      border-color: rgba(251, 191, 36, 0.6);
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 18px 20px 36px;
       display: flex;
       flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Auth / Notice Banner */
+    .auth-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 16px;
+      border-radius: var(--radius-md);
+      border: 1px solid rgba(251, 191, 36, 0.38);
+      background: rgba(251, 191, 36, 0.1);
+      color: #fde68a;
+      font-size: 13px;
+    }
+    .auth-banner strong {
+      font-weight: 650;
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 12px;
     }
-    .card h2 { margin: 0; font-size: 15px; color: #f8fafc; }
-    .meta { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
-    .switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
-    label.sw {
-      display: flex; align-items: center; justify-content: space-between;
-      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 10px; font-size: 13px; cursor: pointer;
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 13px 15px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
     }
-    input[type="text"], input[type="number"], input[type="password"], textarea {
-      width: 100%; background: #0f172a; color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 10px; font-size: 13px; font-family: inherit;
+    .kpi-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
     }
-    textarea { min-height: 92px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .row { display: flex; gap: 8px; align-items: center; }
-    button {
-      border: 0; border-radius: 8px; padding: 8px 14px; font-size: 13px;
-      font-weight: 600; cursor: pointer; background: var(--accent); color: #0f172a;
+    .kpi-value {
+      font-size: 15px;
+      font-weight: 650;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kpi-meta {
+      font-size: 12px;
+      color: var(--text-dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .member-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 2px;
+    }
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text-muted);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
       white-space: nowrap;
     }
-    button.secondary { background: #334155; color: var(--text); }
-    button.danger { background: var(--danger); color: #fff; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
-    .item {
-      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
-      padding: 8px 10px; font-size: 13px; display: flex; justify-content: space-between; gap: 10px; align-items: center;
+    .chip.accent {
+      border-color: rgba(56, 189, 248, 0.35);
+      background: var(--accent-soft);
+      color: #bae6fd;
     }
-    .turn {
-      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; font-size: 13px; display: flex; flex-direction: column; gap: 4px;
+    .chip.green {
+      border-color: rgba(52, 211, 153, 0.35);
+      background: var(--green-soft);
+      color: #a7f3d0;
     }
-    .turn-head { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
-    .err { color: #fca5a5; font-size: 12px; }
-    .toast { font-size: 12px; color: var(--ok); min-height: 18px; }
+    .chip.amber {
+      border-color: rgba(251, 191, 36, 0.35);
+      background: var(--amber-soft);
+      color: #fde68a;
+    }
+    .chip.rose {
+      border-color: rgba(251, 113, 133, 0.35);
+      background: var(--rose-soft);
+      color: #fecdd3;
+    }
+
+    /* Two-column Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .col-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .card-head {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      background: rgba(255, 255, 255, 0.015);
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+      margin: 0;
+    }
+    .card-title svg {
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .card-body {
+      padding: 15px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+
+    /* Segmented Tabs */
+    .seg-tabs {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 9px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--border);
+      gap: 3px;
+    }
+    .seg-tab {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .seg-tab.active {
+      background: rgba(56, 189, 248, 0.18);
+      color: #e0f2fe;
+    }
+
+    /* Form Controls */
+    .field-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    input[type="text"],
+    input[type="password"],
+    input[type="number"],
+    textarea {
+      width: 100%;
+      background: rgba(7, 10, 16, 0.72);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      color: var(--text);
+      padding: 8px 11px;
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    input:focus, textarea:focus {
+      border-color: rgba(56, 189, 248, 0.6);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
+    }
+    textarea {
+      resize: vertical;
+      min-height: 76px;
+    }
+    .input-inline {
+      flex: 1;
+      min-width: 130px;
+    }
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+    .checkbox-label input {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Quick Prompt / Preset Chips */
+    .quick-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .quick-pill {
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text-muted);
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 11.5px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: all 0.15s ease;
+    }
+    .quick-pill:hover {
+      border-color: rgba(56, 189, 248, 0.45);
+      background: var(--accent-soft);
+      color: #e0f2fe;
+    }
+
+    /* Conversation Timeline */
+    .timeline-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 440px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .turn-item {
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 16, 0.56);
+      border-radius: var(--radius-md);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .turn-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .turn-who {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .turn-time {
+      color: var(--text-dim);
+      font-size: 11.5px;
+    }
+    .turn-input {
+      font-size: 13px;
+      color: #cbd5e1;
+      padding-left: 9px;
+      border-left: 2px solid rgba(56, 189, 248, 0.45);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .turn-reply {
+      font-size: 13px;
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(148, 163, 184, 0.09);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .turn-error {
+      font-size: 12.5px;
+      color: #fecdd3;
+      background: var(--rose-soft);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .turn-tools {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    /* Progress Bars for Context Memory */
+    .meter-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .meter-row {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .meter-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .meter-track {
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.07);
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+      transition: width 0.25s ease, background 0.25s ease;
+    }
+    .meter-fill.warn {
+      background: linear-gradient(90deg, #d97706, #fbbf24);
+    }
+    .meter-fill.crit {
+      background: linear-gradient(90deg, #e11d48, #fb7185);
+    }
+    .summary-callout {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(129, 140, 248, 0.3);
+      background: rgba(129, 140, 248, 0.09);
+      font-size: 12.5px;
+      color: #e0e7ff;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .summary-callout-title {
+      font-size: 11px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #a5b4fc;
+      margin-bottom: 4px;
+    }
+
+    /* Switches */
+    .switch-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 16, 0.45);
+      transition: border-color 0.16s ease, background 0.16s ease;
+    }
+    .switch-row.warn-active {
+      border-color: rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.08);
+    }
+    .switch-info {
+      min-width: 0;
+    }
+    .switch-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .switch-desc {
+      font-size: 11.5px;
+      color: var(--text-dim);
+      margin-top: 1px;
+    }
+    .toggle {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+    .toggle input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+    .toggle-slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.25);
+      border: 1px solid var(--border);
+      cursor: pointer;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+    .toggle-slider::before {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 2px;
+      top: 2px;
+      border-radius: 50%;
+      background: #e2e8f0;
+      transition: transform 0.18s ease;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+    }
+    .toggle input:checked + .toggle-slider {
+      background: rgba(56, 189, 248, 0.35);
+      border-color: rgba(56, 189, 248, 0.7);
+    }
+    .toggle input:checked + .toggle-slider::before {
+      transform: translateX(18px);
+      background: #38bdf8;
+    }
+    .switch-row.warn-active .toggle input:checked + .toggle-slider {
+      background: rgba(251, 191, 36, 0.35);
+      border-color: rgba(251, 191, 36, 0.75);
+    }
+    .switch-row.warn-active .toggle input:checked + .toggle-slider::before {
+      background: #fbbf24;
+    }
+    .toggle input:disabled + .toggle-slider {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    /* Reminders */
+    .rem-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 250px;
+      overflow-y: auto;
+    }
+    .rem-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 16, 0.48);
+    }
+    .rem-main {
+      min-width: 0;
+    }
+    .rem-content {
+      font-size: 13px;
+      font-weight: 550;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .rem-meta {
+      font-size: 11.5px;
+      color: var(--text-dim);
+      margin-top: 2px;
+    }
+
+    /* Keywords Editor */
+    .kw-editor {
+      min-height: 130px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      tab-size: 2;
+    }
+    .kw-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--text-dim);
+    }
+
+    .empty-state {
+      padding: 20px 12px;
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 12.5px;
+      border: 1px dashed var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(4, 6, 10, 0.72);
+      backdrop-filter: blur(6px);
+      display: grid;
+      place-items: center;
+      padding: 16px;
+    }
+    .modal-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface-solid);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .modal-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+    }
+    .modal-desc {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    /* Toast Stack */
+    .toast-stack {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 70;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(360px, calc(100vw - 36px));
+      pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto;
+      padding: 10px 14px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: rgba(17, 22, 34, 0.96);
+      color: var(--text);
+      font-size: 12.5px;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+      animation: toastIn 0.18s ease-out;
+    }
+    .toast.ok {
+      border-color: rgba(52, 211, 153, 0.45);
+      color: #a7f3d0;
+    }
+    .toast.err {
+      border-color: rgba(251, 113, 133, 0.5);
+      color: #fecdd3;
+    }
+    @keyframes toastIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @media (max-width: 1024px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 900px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 560px) {
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+      .topbar-inner, .container {
+        padding-left: 14px;
+        padding-right: 14px;
+      }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="header">
+  <!-- Sticky Top Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+            <line x1="12" x2="12" y1="19" y2="22" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>
+            <span>小爱同学 · 语音助手控制台</span>
+            <span id="conn-pill" class="conn-pill offline">
+              <span class="dot"></span>
+              <span id="conn-label">连接中</span>
+            </span>
+            <span id="activity-pill" class="activity-pill" data-state="idle">
+              <span class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span id="activity-label">待机</span>
+            </span>
+          </h1>
+          <div id="brand-sub" class="brand-sub">正在等待状态同步...</div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="btn-token" type="button" class="btn btn-sm">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <span id="btn-token-text">Token 鉴权</span>
+        </button>
+        <button id="btn-stop" type="button" class="btn btn-sm btn-danger">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect width="14" height="14" x="5" y="5" rx="2" />
+          </svg>
+          停止播报
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Auth warning banner (shown on HTTP 401) -->
+    <div id="auth-banner" class="auth-banner hidden">
       <div>
-        <div class="title">
-          <span id="conn-dot" class="dot"></span>
-          <span id="bot-title">TS 语音 AI 助理</span>
-          <span id="activity-pill" class="pill">idle</span>
-        </div>
-        <div class="meta" id="conn-meta">正在连接控制台接口...</div>
+        <strong>需要接口鉴权：</strong>服务端启用了 <span class="mono">TS_WEB_TOKEN</span>，请点击右上角「Token 鉴权」输入访问令牌。
       </div>
-      <div class="row">
-        <button class="secondary" onclick="promptToken()">设置 Token</button>
-        <button class="danger" onclick="stopPlayback()">停止播报</button>
-      </div>
+      <button id="btn-auth-banner" type="button" class="btn btn-sm btn-amber">立即设置 Token</button>
     </div>
 
-    <div class="card">
-      <h2>运行开关（实时生效）</h2>
-      <div class="switches">
-        <label class="sw"><span>免提唤醒 (KWS)</span><input type="checkbox" id="sw-kws" onchange="toggleSwitch('wake_kws_enabled', this.checked)" /></label>
-        <label class="sw"><span>密语直通 (Whisper)</span><input type="checkbox" id="sw-whisper" onchange="toggleSwitch('wake_whisper_enabled', this.checked)" /></label>
-        <label class="sw"><span>百炼联网搜索</span><input type="checkbox" id="sw-search" onchange="toggleSwitch('llm_enable_search', this.checked)" /></label>
-        <label class="sw"><span>唤醒“叮”提示音</span><input type="checkbox" id="sw-chime-wake" onchange="toggleSwitch('chime_on_wake', this.checked)" /></label>
-        <label class="sw"><span>密语“叮”提示音</span><input type="checkbox" id="sw-chime-whisper" onchange="toggleSwitch('chime_on_whisper', this.checked)" /></label>
-        <label class="sw"><span>本地回放调试模式</span><input type="checkbox" id="sw-echo" onchange="toggleSwitch('echo_mode', this.checked)" /></label>
-      </div>
-      <div id="toast" class="toast"></div>
-    </div>
-
-    <div class="grid">
-      <div class="card">
-        <h2>文字模拟对话（免开麦测试大模型 + 工具 + TTS）</h2>
-        <div class="row">
-          <input type="text" id="ask-input" placeholder="例如：帮我设一个1分钟后喝水的提醒 / 今天北京天气如何" onkeydown="if(event.key==='Enter')sendAsk()" />
-          <button onclick="sendAsk()">发送</button>
+    <!-- 4-Tile KPI Telemetry Strip -->
+    <section class="kpi-grid" aria-label="系统遥测状态">
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>语音频道</span>
+          <span id="kpi-member-count" class="chip">0 人在线</span>
         </div>
-        <h2>频道主动语音播报（测试 CosyVoice TTS）</h2>
-        <div class="row">
-          <input type="text" id="speak-input" placeholder="输入要播报到 TS 频道的话..." onkeydown="if(event.key==='Enter')sendSpeak()" />
-          <button class="secondary" onclick="sendSpeak()">播报</button>
-        </div>
-        <label style="font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:center;">
-          <input type="checkbox" id="speak-text-fallback" checked /> 同步发送频道文字消息
-        </label>
+        <div id="kpi-channel" class="kpi-value">—</div>
+        <div id="kpi-members" class="member-chips"></div>
       </div>
 
-      <div class="card">
-        <h2>提醒事项（Redis / 内存）</h2>
-        <div class="row">
-          <input type="text" id="rem-content" placeholder="提醒内容，如：起来喝水" />
-          <input type="number" id="rem-delay" value="60" min="1" style="width:96px;" title="延迟秒数" />
-          <button onclick="addReminder()">+ 秒后</button>
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>AI 与语音引擎</span>
+          <span id="kpi-engine-badge" class="chip">检查中</span>
         </div>
-        <div class="list" id="rem-list"></div>
-      </div>
-    </div>
-
-    <div class="grid">
-      <div class="card">
-        <h2>唤醒词热加载 (data/keywords.txt)</h2>
-        <textarea id="kw-editor" spellcheck="false"></textarea>
-        <div class="row" style="justify-content:space-between;">
-          <span class="meta" id="kw-path">保存后约 2 秒自动生效（提交前校验 tokens.txt）</span>
-          <button onclick="saveKeywords()">保存唤醒词</button>
-        </div>
+        <div id="kpi-chat-model" class="kpi-value mono">—</div>
+        <div id="kpi-tts-model" class="kpi-meta mono">—</div>
       </div>
 
-      <div class="card">
-        <h2>对话上下文（Responses 会话 + 自动压缩）</h2>
-        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
-          <div class="meta" id="ctx-meta">加载中...</div>
-          <div class="row">
-            <button class="secondary" onclick="compactContext()">立即压缩</button>
-            <button class="danger" onclick="clearContext()">清空上下文</button>
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>运行状态</span>
+          <span id="kpi-backend" class="chip mono">—</span>
+        </div>
+        <div id="kpi-uptime" class="kpi-value tnum">—</div>
+        <div id="kpi-rss" class="kpi-meta tnum">—</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>会话记忆</span>
+          <span id="kpi-ctx-badge" class="chip">未激活</span>
+        </div>
+        <div id="kpi-ctx-usage" class="kpi-value tnum">0 / 20 轮</div>
+        <div id="kpi-ctx-idle" class="kpi-meta tnum">空闲超时 —</div>
+      </div>
+    </section>
+
+    <!-- Main Two-Column Workspace -->
+    <div class="workspace">
+      <!-- Left Column: Interaction + Context + Timeline -->
+      <div class="col-stack">
+        <!-- Ask / Speak & Recent Turns Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              </svg>
+              对话与播报终端
+            </h2>
+            <div class="seg-tabs" role="tablist" aria-label="交互模式">
+              <button id="tab-ask" type="button" class="seg-tab active" role="tab" aria-selected="true">AI 模拟对话</button>
+              <button id="tab-speak" type="button" class="seg-tab" role="tab" aria-selected="false">频道直接播报</button>
+            </div>
           </div>
-        </div>
-        <div class="meta" id="ctx-summary" style="display:none;background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:8px 10px;"></div>
-        <h2>最近对话记录</h2>
-        <div class="list" id="turn-list"></div>
+
+          <div class="card-body">
+            <!-- Panel: Ask AI -->
+            <form id="form-ask">
+              <div class="field-row" style="margin-bottom: 8px;">
+                <input id="ask-speaker" class="input-inline" type="text" placeholder="说话人昵称（默认：控制台）" style="max-width: 210px;" />
+                <div class="quick-pills" aria-label="快捷指令">
+                  <button type="button" class="quick-pill" data-prompt="频道里现在有谁？">频道里有谁</button>
+                  <button type="button" class="quick-pill" data-prompt="今天北京天气怎么样？">查天气</button>
+                  <button type="button" class="quick-pill" data-prompt="5分钟后提醒我喝水">5分后提醒喝水</button>
+                </div>
+              </div>
+              <textarea id="ask-text" placeholder="输入想对小爱同学说的话（触发完整 AI 对话与语音回复，Ctrl/Cmd + Enter 发送）..."></textarea>
+              <div class="field-row" style="justify-content: flex-end; margin-top: 8px;">
+                <button id="btn-ask" type="submit" class="btn btn-primary">发送并语音回复</button>
+              </div>
+            </form>
+
+            <!-- Panel: Direct Speak -->
+            <form id="form-speak" class="hidden">
+              <textarea id="speak-text" placeholder="输入要在 TeamSpeak 频道中直接合成播报的文本（跳过 AI 生成）..."></textarea>
+              <div class="field-row" style="justify-content: space-between; margin-top: 8px;">
+                <label class="checkbox-label">
+                  <input id="speak-send-chat" type="checkbox" checked />
+                  同步发送频道文字消息
+                </label>
+                <button id="btn-speak" type="submit" class="btn btn-primary">立即语音播报</button>
+              </div>
+            </form>
+
+            <!-- Conversation Timeline -->
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 4px;">
+              <span style="font-size: 12px; font-weight: 600; color: var(--text-muted);">最近交互记录</span>
+              <span id="turns-count" class="mono" style="font-size: 11.5px; color: var(--text-dim);">0 条</span>
+            </div>
+            <div id="timeline" class="timeline-box">
+              <div class="empty-state">暂无交互记录</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Context & Compaction Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <ellipse cx="12" cy="5" rx="9" ry="3" />
+                <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+                <path d="M3 12a9 3 0 0 0 18 0" />
+              </svg>
+              会话上下文与自动压缩
+            </h2>
+            <div class="field-row">
+              <button id="btn-ctx-compact" type="button" class="btn btn-sm">立即压缩</button>
+              <button id="btn-ctx-clear" type="button" class="btn btn-sm btn-danger">清空上下文</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="meter-group">
+              <div class="meter-row">
+                <div class="meter-label">
+                  <span>对话轮次水位</span>
+                  <span id="ctx-turns-label" class="mono">0 / 20</span>
+                </div>
+                <div class="meter-track"><div id="ctx-turns-bar" class="meter-fill"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-label">
+                  <span>估算 Token 水位</span>
+                  <span id="ctx-tokens-label" class="mono">0 / 16000</span>
+                </div>
+                <div class="meter-track"><div id="ctx-tokens-bar" class="meter-fill"></div></div>
+              </div>
+            </div>
+            <div id="ctx-meta-line" class="field-row" style="justify-content: space-between; font-size: 12px; color: var(--text-muted);">
+              <span id="ctx-idle-detail" class="tnum">空闲超时：—</span>
+              <span id="ctx-compactions" class="tnum">累计压缩：0 次</span>
+            </div>
+            <div id="ctx-summary-box" class="summary-callout hidden">
+              <div class="summary-callout-title">已压缩历史摘要</div>
+              <div id="ctx-summary-text"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right Column: Switches + Reminders + Keywords -->
+      <div class="col-stack">
+        <!-- Real-time Feature Switches -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="4" x2="20" y1="9" y2="9" />
+                <line x1="4" x2="20" y1="15" y2="15" />
+                <line x1="10" x2="8" y1="3" y2="21" />
+                <line x1="16" x2="14" y1="3" y2="21" />
+              </svg>
+              实时运行开关
+            </h2>
+            <span style="font-size: 11.5px; color: var(--text-dim);">即时生效</span>
+          </div>
+          <div class="card-body">
+            <div id="switch-list" class="switch-list"></div>
+          </div>
+        </section>
+
+        <!-- Reminders Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <polyline points="12 6 12 12 16 14" />
+              </svg>
+              定时提醒队列
+            </h2>
+            <span id="rem-count" class="chip">0 项待触发</span>
+          </div>
+          <div class="card-body">
+            <form id="form-rem" style="display: flex; flex-direction: column; gap: 8px;">
+              <input id="rem-content" type="text" placeholder="提醒内容，例如：开团 / 休息一下" />
+              <div class="field-row">
+                <input id="rem-delay" class="input-inline mono" type="number" min="1" placeholder="延迟秒数（如 300）" />
+                <input id="rem-due-at" class="input-inline mono" type="text" placeholder="或绝对时间 YYYY-MM-DD HH:MM:SS" />
+                <button id="btn-rem-add" type="submit" class="btn btn-primary btn-sm">添加</button>
+              </div>
+              <div class="quick-pills">
+                <span style="font-size: 11.5px; color: var(--text-dim);">快捷延迟：</span>
+                <button type="button" class="quick-pill" data-delay="60">1 分钟</button>
+                <button type="button" class="quick-pill" data-delay="300">5 分钟</button>
+                <button type="button" class="quick-pill" data-delay="900">15 分钟</button>
+                <button type="button" class="quick-pill" data-delay="1800">30 分钟</button>
+              </div>
+            </form>
+            <div id="rem-list" class="rem-list">
+              <div class="empty-state">暂无待触发的提醒</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Hot Keywords Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+              唤醒词热加载配置
+            </h2>
+            <div class="field-row">
+              <button id="btn-kw-reload" type="button" class="btn btn-sm">重新读取</button>
+              <button id="btn-kw-save" type="button" class="btn btn-sm btn-primary">保存并热重载</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <textarea id="kw-editor" class="kw-editor" spellcheck="false" placeholder="每行一条唤醒词配置，例如：x ia o ai t ong x ue @小爱同学"></textarea>
+            <div class="kw-footer">
+              <span id="kw-path" class="mono" style="overflow: hidden; text-overflow: ellipsis; max-width: 260px;">—</span>
+              <span id="kw-stats" class="mono">0 行 · Ctrl/Cmd+S 保存</span>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- Token Auth Modal -->
+  <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
+    <div class="modal-card">
+      <h3 id="token-modal-title" class="modal-title">设置控制台 Bearer Token</h3>
+      <p class="modal-desc">
+        对应服务端环境变量 <span class="mono">TS_WEB_TOKEN</span>，仅保存在当前浏览器的 localStorage 中。
+      </p>
+      <input id="token-input" type="password" placeholder="输入 Token（留空并保存可清除）" autocomplete="off" />
+      <div class="field-row" style="justify-content: flex-end;">
+        <button id="btn-token-clear" type="button" class="btn btn-sm">清除</button>
+        <button id="btn-token-cancel" type="button" class="btn btn-sm">取消</button>
+        <button id="btn-token-save" type="button" class="btn btn-sm btn-primary">保存令牌</button>
       </div>
     </div>
   </div>
 
-<script>
-const TOKEN_KEY = 'ts_voice_agent_web_token';
-function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
-function promptToken() {
-  const cur = getToken();
-  const next = window.prompt('请输入 TS_WEB_TOKEN（未配置留空即可）：', cur);
-  if (next !== null) {
-    localStorage.setItem(TOKEN_KEY, next.trim());
-    refreshAll();
-  }
-}
-function showToast(msg, isErr) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.style.color = isErr ? '#fca5a5' : '#22c55e';
-}
-async function api(path, opts = {}) {
-  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-  const tok = getToken();
-  if (tok) headers['Authorization'] = 'Bearer ' + tok;
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
-  if (res.status === 401) {
-    showToast('鉴权失败，请点击右上角“设置 Token”', true);
-    throw new Error('unauthorized');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-  return data;
-}
-function fmtUptime(s) {
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  return `${h}h ${m}m ${sec}s`;
-}
-async function refreshStatus() {
-  const d = await api('/api/status');
-  const dot = document.getElementById('conn-dot');
-  dot.className = 'dot' + (d.connection.connected ? ' on' : '');
-  document.getElementById('bot-title').textContent = `${d.connection.nickname} (${d.connection.server_name || '未连接'})`;
-  document.getElementById('activity-pill').textContent = d.connection.activity;
-  const members = d.connection.members.length ? d.connection.members.join('、') : '仅自己';
-  const rss = d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MB` : 'N/A';
-  document.getElementById('conn-meta').textContent =
-    `频道: ${d.connection.channel_name || '-'} | 成员: ${members} | 活跃解码器: ${d.active_decoders} | 提醒: ${d.reminder_backend} | LLM: ${d.llm_configured ? d.chat_model : '未配置'} | TTS: ${d.tts_configured ? d.tts_model : '未配置'} | RSS: ${rss} | 运行: ${fmtUptime(d.uptime_secs)}`;
-  document.getElementById('sw-kws').checked = d.switches.wake_kws_enabled;
-  document.getElementById('sw-whisper').checked = d.switches.wake_whisper_enabled;
-  document.getElementById('sw-search').checked = d.switches.llm_enable_search;
-  document.getElementById('sw-chime-wake').checked = d.switches.chime_on_wake;
-  document.getElementById('sw-chime-whisper').checked = d.switches.chime_on_whisper;
-  document.getElementById('sw-echo').checked = d.switches.echo_mode;
+  <!-- Toast Container -->
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-  if (d.context) {
-    const c = d.context;
-    const stateTxt = c.compacting ? '压缩中...' : (c.active ? '会话活跃' : '全新话题');
-    const idleTxt = c.idle_remaining_secs !== null ? `${c.idle_remaining_secs}s 后超时` : `超时 ${c.idle_timeout_secs}s`;
-    document.getElementById('ctx-meta').textContent =
-      `${stateTxt} | 轮数: ${c.turn_count}/${c.max_turns} | Tokens: ${c.last_input_tokens}/${c.max_tokens} | ${idleTxt} | 已压缩: ${c.compaction_count}次`;
-    const sumEl = document.getElementById('ctx-summary');
-    if (c.compacted_summary) {
-      sumEl.style.display = 'block';
-      sumEl.textContent = `压缩摘要: ${c.compacted_summary}`;
-    } else {
-      sumEl.style.display = 'none';
-      sumEl.textContent = '';
-    }
-  }
+  <script>
+    (() => {
+      "use strict";
 
-  const turnList = document.getElementById('turn-list');
-  turnList.innerHTML = '';
-  if (!d.recent_turns.length) {
-    turnList.innerHTML = '<div class="meta">暂无对话记录</div>';
-  } else {
-    for (const t of d.recent_turns) {
-      const div = document.createElement('div');
-      div.className = 'turn';
-      const head = document.createElement('div');
-      head.className = 'turn-head';
-      head.textContent = `${t.timestamp_cst} · ${t.speaker} (${t.trigger})`;
-      const q = document.createElement('div');
-      q.textContent = `问: ${t.input_summary}`;
-      const a = document.createElement('div');
-      a.textContent = t.reply ? `答: ${t.reply}` : '';
-      div.append(head, q, a);
-      if (t.tools_used && t.tools_used.length) {
-        const tl = document.createElement('div');
-        tl.className = 'meta';
-        tl.textContent = `工具: ${t.tools_used.join(', ')}`;
-        div.appendChild(tl);
+      const TOKEN_KEY = "ts_voice_agent_web_token";
+      const POLL_INTERVAL_MS = 2500;
+
+      const SWITCH_DEFS = [
+        { key: "wake_kws_enabled", label: "KWS 关键词唤醒", desc: "本地 Sherpa-ONNX 实时音素唤醒检测" },
+        { key: "wake_whisper_enabled", label: "频道私聊触发", desc: "接收 TS3 私聊文本消息直接提问" },
+        { key: "chime_on_wake", label: "唤醒提示音", desc: "检测到唤醒词时播放提示音" },
+        { key: "chime_on_whisper", label: "私聊提示音", desc: "收到私聊消息触发时播放提示音" },
+        { key: "llm_enable_search", label: "AI 联网搜索", desc: "允许大模型检索实时天气与网络资讯" },
+        { key: "echo_mode", label: "本地回声测试", desc: "调试模式：录音后直接复读播放而不走 AI", warn: true }
+      ];
+
+      const ACTIVITY_MAP = {
+        idle: "待机",
+        listening: "聆听中",
+        thinking: "思考中",
+        speaking: "播报中"
+      };
+
+      const TRIGGER_MAP = {
+        kws: { text: "语音唤醒", cls: "accent" },
+        whisper: { text: "频道私聊", cls: "green" },
+        web_ask: { text: "控制台对话", cls: "accent" },
+        web_speak: { text: "直接播报", cls: "" },
+        reminder: { text: "定时提醒", cls: "amber" }
+      };
+
+      const state = {
+        switches: {},
+        lastTurnsJson: "",
+        lastRemindersJson: "",
+        lastMembersJson: "",
+        keywordsLoaded: false,
+        pollTimer: null
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function getToken() {
+        try {
+          return localStorage.getItem(TOKEN_KEY) || "";
+        } catch {
+          return "";
+        }
       }
-      if (t.error) {
-        const er = document.createElement('div');
-        er.className = 'err';
-        er.textContent = `错误: ${t.error}`;
-        div.appendChild(er);
+
+      function setToken(val) {
+        try {
+          if (val) {
+            localStorage.setItem(TOKEN_KEY, val);
+          } else {
+            localStorage.removeItem(TOKEN_KEY);
+          }
+        } catch {
+          // Ignore storage restrictions
+        }
+        updateTokenButtonState();
       }
-      turnList.appendChild(div);
-    }
-  }
-}
-async function refreshReminders() {
-  const d = await api('/api/reminders');
-  const box = document.getElementById('rem-list');
-  box.innerHTML = '';
-  if (!d.items.length) {
-    box.innerHTML = '<div class="meta">暂无待办提醒</div>';
-    return;
-  }
-  for (const r of d.items) {
-    const item = document.createElement('div');
-    item.className = 'item';
-    const left = document.createElement('div');
-    left.textContent = `#${r.id} [${r.due_at_cst}] (${r.creator}) ${r.content}`;
-    const btn = document.createElement('button');
-    btn.className = 'secondary';
-    btn.textContent = '取消';
-    btn.onclick = () => cancelReminder(r.id);
-    item.append(left, btn);
-    box.appendChild(item);
-  }
-}
-async function loadKeywords() {
-  const d = await api('/api/keywords');
-  document.getElementById('kw-editor').value = d.content;
-  document.getElementById('kw-path').textContent = `路径: ${d.path}（保存后约 2 秒自动生效）`;
-}
-async function toggleSwitch(key, val) {
-  try {
-    await api('/api/switches', { method: 'POST', body: JSON.stringify({ [key]: val }) });
-    showToast(`已更新 ${key} = ${val}`);
-  } catch (e) { showToast(e.message, true); }
-}
-async function stopPlayback() {
-  try { await api('/api/stop', { method: 'POST' }); showToast('已发送停止播报指令'); }
-  catch (e) { showToast(e.message, true); }
-}
-async function sendAsk() {
-  const input = document.getElementById('ask-input');
-  const text = input.value.trim();
-  if (!text) return;
-  try {
-    await api('/api/ask', { method: 'POST', body: JSON.stringify({ text }) });
-    input.value = '';
-    showToast('已提交文字对话至大模型');
-    setTimeout(refreshStatus, 800);
-  } catch (e) { showToast(e.message, true); }
-}
-async function sendSpeak() {
-  const input = document.getElementById('speak-input');
-  const text = input.value.trim();
-  if (!text) return;
-  const fallback = document.getElementById('speak-text-fallback').checked;
-  try {
-    await api('/api/speak', { method: 'POST', body: JSON.stringify({ text, send_channel_message: fallback }) });
-    input.value = '';
-    showToast('已发送语音播报指令');
-  } catch (e) { showToast(e.message, true); }
-}
-async function addReminder() {
-  const contentEl = document.getElementById('rem-content');
-  const delayEl = document.getElementById('rem-delay');
-  const content = contentEl.value.trim();
-  const delay_seconds = parseInt(delayEl.value, 10);
-  if (!content || !delay_seconds) return;
-  try {
-    await api('/api/reminders', { method: 'POST', body: JSON.stringify({ content, delay_seconds }) });
-    contentEl.value = '';
-    showToast('提醒已创建');
-    refreshReminders();
-  } catch (e) { showToast(e.message, true); }
-}
-async function cancelReminder(id) {
-  try {
-    await api(`/api/reminders/${id}`, { method: 'DELETE' });
-    showToast(`已取消提醒 #${id}`);
-    refreshReminders();
-  } catch (e) { showToast(e.message, true); }
-}
-async function saveKeywords() {
-  const content = document.getElementById('kw-editor').value;
-  try {
-    const r = await api('/api/keywords', { method: 'PUT', body: JSON.stringify({ content }) });
-    showToast(`已保存 ${r.lines} 条唤醒词（约 2 秒内热加载）`);
-  } catch (e) { showToast(e.message, true); }
-}
-async function clearContext() {
-  try {
-    await api('/api/context/clear', { method: 'POST' });
-    showToast('已清空对话上下文，下一轮开启全新话题');
-    refreshStatus();
-  } catch (e) { showToast(e.message, true); }
-}
-async function compactContext() {
-  try {
-    await api('/api/context/compact', { method: 'POST' });
-    showToast('已触发后台对话压缩');
-    setTimeout(refreshStatus, 1000);
-  } catch (e) { showToast(e.message, true); }
-}
-async function refreshAll() {
-  try {
-    await Promise.all([refreshStatus(), refreshReminders(), loadKeywords()]);
-  } catch (_) {}
-}
-refreshAll();
-setInterval(() => { refreshStatus().catch(() => {}); refreshReminders().catch(() => {}); }, 2500);
-</script>
+
+      function updateTokenButtonState() {
+        const has = Boolean(getToken());
+        $("btn-token-text").textContent = has ? "已配置 Token" : "Token 鉴权";
+      }
+
+      function toast(message, kind = "ok") {
+        const stack = $("toast-stack");
+        const el = document.createElement("div");
+        el.className = "toast " + (kind === "err" ? "err" : "ok");
+        el.textContent = message;
+        stack.appendChild(el);
+        setTimeout(() => {
+          el.remove();
+        }, 3200);
+      }
+
+      async function apiFetch(path, options = {}) {
+        const headers = Object.assign({}, options.headers || {});
+        const token = getToken();
+        if (token) {
+          headers["Authorization"] = "Bearer " + token;
+        }
+        if (options.body !== undefined && !headers["Content-Type"]) {
+          headers["Content-Type"] = "application/json";
+        }
+        const res = await fetch(path, {
+          method: options.method || "GET",
+          headers,
+          body: options.body
+        });
+
+        if (res.status === 401) {
+          $("auth-banner").classList.remove("hidden");
+          throw new Error("未授权 (HTTP 401)，请设置正确的 Bearer Token");
+        }
+        $("auth-banner").classList.add("hidden");
+
+        const text = await res.text();
+        let data = {};
+        if (text) {
+          try {
+            data = JSON.parse(text);
+          } catch {
+            data = { raw: text };
+          }
+        }
+        if (!res.ok) {
+          const msg = data && data.error ? data.error : "请求失败 HTTP " + res.status;
+          throw new Error(msg);
+        }
+        return data;
+      }
+
+      function formatDuration(totalSecs) {
+        const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
+        const d = Math.floor(s / 86400);
+        const h = Math.floor((s % 86400) / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const sec = s % 60;
+        if (d > 0) return d + "天 " + h + "时 " + m + "分";
+        if (h > 0) return h + "时 " + m + "分 " + sec + "秒";
+        if (m > 0) return m + "分 " + sec + "秒";
+        return sec + "秒";
+      }
+
+      function formatRss(kb) {
+        if (kb === null || kb === undefined) return "内存占用：不可用";
+        const mb = Number(kb) / 1024;
+        return "内存占用：" + mb.toFixed(1) + " MB";
+      }
+
+      function renderSwitches(switches) {
+        state.switches = switches || {};
+        const container = $("switch-list");
+        if (!container.dataset.built) {
+          container.textContent = "";
+          for (const def of SWITCH_DEFS) {
+            const row = document.createElement("div");
+            row.className = "switch-row";
+            row.id = "sw-row-" + def.key;
+
+            const info = document.createElement("div");
+            info.className = "switch-info";
+
+            const title = document.createElement("div");
+            title.className = "switch-title";
+            title.textContent = def.label;
+            if (def.warn) {
+              const badge = document.createElement("span");
+              badge.className = "chip amber";
+              badge.textContent = "调试";
+              title.appendChild(badge);
+            }
+
+            const desc = document.createElement("div");
+            desc.className = "switch-desc";
+            desc.textContent = def.desc;
+
+            info.appendChild(title);
+            info.appendChild(desc);
+
+            const toggle = document.createElement("label");
+            toggle.className = "toggle";
+
+            const input = document.createElement("input");
+            input.type = "checkbox";
+            input.id = "sw-input-" + def.key;
+            input.addEventListener("change", () => toggleSwitch(def.key, input.checked, input));
+
+            const slider = document.createElement("span");
+            slider.className = "toggle-slider";
+
+            toggle.appendChild(input);
+            toggle.appendChild(slider);
+
+            row.appendChild(info);
+            row.appendChild(toggle);
+            container.appendChild(row);
+          }
+          container.dataset.built = "1";
+        }
+
+        for (const def of SWITCH_DEFS) {
+          const checked = Boolean(state.switches[def.key]);
+          const input = $("sw-input-" + def.key);
+          const row = $("sw-row-" + def.key);
+          if (input) input.checked = checked;
+          if (row) {
+            row.classList.toggle("warn-active", Boolean(def.warn && checked));
+          }
+        }
+      }
+
+      async function toggleSwitch(key, value, inputEl) {
+        inputEl.disabled = true;
+        try {
+          const updated = await apiFetch("/api/switches", {
+            method: "POST",
+            body: JSON.stringify({ [key]: value })
+          });
+          renderSwitches(updated);
+          toast("开关状态已更新");
+        } catch (err) {
+          inputEl.checked = !value;
+          toast(err.message, "err");
+        } finally {
+          inputEl.disabled = false;
+        }
+      }
+
+      function renderMembers(members) {
+        const list = Array.isArray(members) ? members : [];
+        const json = JSON.stringify(list);
+        if (json === state.lastMembersJson) return;
+        state.lastMembersJson = json;
+
+        $("kpi-member-count").textContent = list.length + " 人在线";
+        const box = $("kpi-members");
+        box.textContent = "";
+        if (list.length === 0) {
+          const empty = document.createElement("span");
+          empty.className = "kpi-meta";
+          empty.textContent = "频道内暂无其他成员";
+          box.appendChild(empty);
+          return;
+        }
+        const shown = list.slice(0, 6);
+        for (const name of shown) {
+          const chip = document.createElement("span");
+          chip.className = "chip";
+          chip.textContent = name;
+          box.appendChild(chip);
+        }
+        if (list.length > 6) {
+          const more = document.createElement("span");
+          more.className = "chip accent";
+          more.textContent = "+" + (list.length - 6);
+          box.appendChild(more);
+        }
+      }
+
+      function applyMeter(barEl, ratio) {
+        const pct = Math.max(0, Math.min(100, ratio * 100));
+        barEl.style.width = pct.toFixed(1) + "%";
+        barEl.classList.remove("warn", "crit");
+        if (ratio >= 0.9) {
+          barEl.classList.add("crit");
+        } else if (ratio >= 0.75) {
+          barEl.classList.add("warn");
+        }
+      }
+
+      function renderContext(ctx) {
+        const c = ctx || {};
+        const active = Boolean(c.active);
+        const turnCount = Number(c.turn_count || 0);
+        const maxTurns = Math.max(1, Number(c.max_turns || 20));
+        const tokens = Number(c.last_input_tokens || 0);
+        const maxTokens = Math.max(1, Number(c.max_tokens || 16000));
+        const compacting = Boolean(c.compacting);
+
+        const badge = $("kpi-ctx-badge");
+        badge.className = "chip " + (compacting ? "amber" : active ? "green" : "");
+        badge.textContent = compacting ? "压缩中..." : active ? "对话中" : "未激活";
+
+        $("kpi-ctx-usage").textContent = turnCount + " / " + maxTurns + " 轮 · " + tokens + " tok";
+        const idleText = c.idle_remaining_secs !== null && c.idle_remaining_secs !== undefined
+          ? "剩余 " + formatDuration(c.idle_remaining_secs) + " 自动清空"
+          : "空闲超时 " + formatDuration(c.idle_timeout_secs || 900);
+        $("kpi-ctx-idle").textContent = idleText;
+
+        $("ctx-turns-label").textContent = turnCount + " / " + maxTurns + " 轮";
+        $("ctx-tokens-label").textContent = tokens + " / " + maxTokens + " tokens";
+        applyMeter($("ctx-turns-bar"), turnCount / maxTurns);
+        applyMeter($("ctx-tokens-bar"), tokens / maxTokens);
+
+        $("ctx-idle-detail").textContent = "空闲自动重置：" + idleText;
+        $("ctx-compactions").textContent = "累计压缩：" + Number(c.compaction_count || 0) + " 次";
+
+        const summaryBox = $("ctx-summary-box");
+        if (c.compacted_summary) {
+          summaryBox.classList.remove("hidden");
+          $("ctx-summary-text").textContent = c.compacted_summary;
+        } else {
+          summaryBox.classList.add("hidden");
+          $("ctx-summary-text").textContent = "";
+        }
+
+        const btnCompact = $("btn-ctx-compact");
+        btnCompact.disabled = compacting || !active || turnCount === 0;
+        btnCompact.textContent = compacting ? "正在压缩..." : "立即压缩";
+        $("btn-ctx-clear").disabled = !active && turnCount === 0 && !c.compacted_summary;
+      }
+
+      function renderTimeline(turns) {
+        const list = Array.isArray(turns) ? turns : [];
+        const json = JSON.stringify(list);
+        if (json === state.lastTurnsJson) return;
+        state.lastTurnsJson = json;
+
+        $("turns-count").textContent = list.length + " 条";
+        const box = $("timeline");
+        box.textContent = "";
+
+        if (list.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "暂无交互记录，试着唤醒小爱同学或在上方输入测试消息";
+          box.appendChild(empty);
+          return;
+        }
+
+        const ordered = list.slice().reverse();
+        for (const item of ordered) {
+          const card = document.createElement("div");
+          card.className = "turn-item";
+
+          const meta = document.createElement("div");
+          meta.className = "turn-meta";
+
+          const who = document.createElement("div");
+          who.className = "turn-who";
+
+          const trigInfo = TRIGGER_MAP[item.trigger] || { text: item.trigger || "未知", cls: "" };
+          const trigChip = document.createElement("span");
+          trigChip.className = "chip " + trigInfo.cls;
+          trigChip.textContent = trigInfo.text;
+
+          const speakerSpan = document.createElement("span");
+          speakerSpan.textContent = item.speaker || "未知用户";
+
+          who.appendChild(trigChip);
+          who.appendChild(speakerSpan);
+
+          const time = document.createElement("span");
+          time.className = "turn-time mono";
+          time.textContent = item.timestamp_cst || "";
+
+          meta.appendChild(who);
+          meta.appendChild(time);
+          card.appendChild(meta);
+
+          if (item.input_summary) {
+            const inp = document.createElement("div");
+            inp.className = "turn-input";
+            inp.textContent = item.input_summary;
+            card.appendChild(inp);
+          }
+
+          if (item.reply) {
+            const rep = document.createElement("div");
+            rep.className = "turn-reply";
+            rep.textContent = item.reply;
+            card.appendChild(rep);
+          }
+
+          if (Array.isArray(item.tools_used) && item.tools_used.length > 0) {
+            const tools = document.createElement("div");
+            tools.className = "turn-tools";
+            for (const toolName of item.tools_used) {
+              const tc = document.createElement("span");
+              tc.className = "chip accent mono";
+              tc.textContent = "tool:" + toolName;
+              tools.appendChild(tc);
+            }
+            card.appendChild(tools);
+          }
+
+          if (item.error) {
+            const errEl = document.createElement("div");
+            errEl.className = "turn-error";
+            errEl.textContent = "错误：" + item.error;
+            card.appendChild(errEl);
+          }
+
+          box.appendChild(card);
+        }
+      }
+
+      function renderStatus(data) {
+        const conn = data.connection || {};
+        const online = Boolean(conn.connected);
+        const pill = $("conn-pill");
+        pill.className = "conn-pill " + (online ? "online" : "offline");
+        $("conn-label").textContent = online ? "TS3 已连接" : "TS3 未连接";
+
+        const act = conn.activity || "idle";
+        const actPill = $("activity-pill");
+        actPill.dataset.state = act;
+        $("activity-label").textContent = ACTIVITY_MAP[act] || act;
+
+        const serverName = conn.server_name || "未知服务器";
+        const nickname = conn.nickname || "—";
+        $("brand-sub").textContent = serverName + " · 昵称: " + nickname;
+
+        $("kpi-channel").textContent = conn.channel_name || "未进入频道";
+        renderMembers(conn.members);
+
+        const readyCount = (data.llm_configured ? 1 : 0) + (data.tts_configured ? 1 : 0);
+        const engineBadge = $("kpi-engine-badge");
+        engineBadge.className = "chip " + (readyCount === 2 ? "green" : "amber");
+        engineBadge.textContent = readyCount === 2 ? "LLM + TTS 就绪" : "部分配置缺失";
+        $("kpi-chat-model").textContent = data.chat_model || "未配置 LLM";
+        $("kpi-tts-model").textContent = (data.tts_model || "—") + " · " + (data.tts_voice || "—");
+
+        $("kpi-backend").textContent = "store:" + (data.reminder_backend || "—");
+        $("kpi-uptime").textContent = "运行 " + formatDuration(data.uptime_secs || 0);
+        $("kpi-rss").textContent = formatRss(data.rss_kb) + " · 解码器 " + Number(data.active_decoders || 0);
+
+        renderSwitches(data.switches);
+        renderContext(data.context);
+        renderTimeline(data.recent_turns);
+      }
+
+      function renderReminders(payload) {
+        const items = Array.isArray(payload && payload.items) ? payload.items : [];
+        const json = JSON.stringify(items);
+        if (json === state.lastRemindersJson) return;
+        state.lastRemindersJson = json;
+
+        $("rem-count").textContent = items.length + " 项待触发";
+        const list = $("rem-list");
+        list.textContent = "";
+
+        if (items.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "暂无待触发的提醒";
+          list.appendChild(empty);
+          return;
+        }
+
+        for (const r of items) {
+          const row = document.createElement("div");
+          row.className = "rem-item";
+
+          const main = document.createElement("div");
+          main.className = "rem-main";
+
+          const content = document.createElement("div");
+          content.className = "rem-content";
+          content.textContent = r.content || "";
+
+          const meta = document.createElement("div");
+          meta.className = "rem-meta mono";
+          meta.textContent = "#" + r.id + " · " + (r.due_at_cst || "") + " · 创建人: " + (r.creator || "—");
+
+          main.appendChild(content);
+          main.appendChild(meta);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.textContent = "取消";
+          delBtn.addEventListener("click", () => cancelReminder(r.id, delBtn));
+
+          row.appendChild(main);
+          row.appendChild(delBtn);
+          list.appendChild(row);
+        }
+      }
+
+      function updateKeywordStats() {
+        const text = $("kw-editor").value;
+        const lines = text ? text.split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length : 0;
+        $("kw-stats").textContent = lines + " 条有效规则 · Ctrl/Cmd+S 保存";
+      }
+
+      async function loadKeywords(showToast = false) {
+        try {
+          const data = await apiFetch("/api/keywords");
+          $("kw-editor").value = data.content || "";
+          $("kw-path").textContent = data.path || "keywords.txt";
+          state.keywordsLoaded = true;
+          updateKeywordStats();
+          if (showToast) toast("已重新读取唤醒词文件");
+        } catch (err) {
+          if (showToast) toast(err.message, "err");
+        }
+      }
+
+      async function saveKeywords() {
+        const btn = $("btn-kw-save");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/keywords", {
+            method: "PUT",
+            body: JSON.stringify({ content: $("kw-editor").value })
+          });
+          toast("唤醒词已保存并热重载（共 " + Number(res.lines || 0) + " 条）");
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      async function cancelReminder(id, btn) {
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/reminders/" + encodeURIComponent(String(id)), { method: "DELETE" });
+          toast("已取消提醒 #" + id);
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+          btn.disabled = false;
+        }
+      }
+
+      async function refreshAll() {
+        try {
+          const [statusData, remData] = await Promise.all([
+            apiFetch("/api/status"),
+            apiFetch("/api/reminders")
+          ]);
+          renderStatus(statusData);
+          renderReminders(remData);
+          if (!state.keywordsLoaded) {
+            loadKeywords(false);
+          }
+        } catch {
+          // Handled via auth banner / offline pill on status failure
+        }
+      }
+
+      function switchTab(mode) {
+        const isAsk = mode === "ask";
+        $("tab-ask").classList.toggle("active", isAsk);
+        $("tab-ask").setAttribute("aria-selected", String(isAsk));
+        $("tab-speak").classList.toggle("active", !isAsk);
+        $("tab-speak").setAttribute("aria-selected", String(!isAsk));
+        $("form-ask").classList.toggle("hidden", !isAsk);
+        $("form-speak").classList.toggle("hidden", isAsk);
+      }
+
+      function openTokenModal() {
+        $("token-input").value = getToken();
+        $("token-modal").classList.remove("hidden");
+        $("token-input").focus();
+      }
+
+      function closeTokenModal() {
+        $("token-modal").classList.add("hidden");
+      }
+
+      // Wire events
+      $("tab-ask").addEventListener("click", () => switchTab("ask"));
+      $("tab-speak").addEventListener("click", () => switchTab("speak"));
+
+      document.querySelectorAll("[data-prompt]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("ask-text").value = btn.getAttribute("data-prompt") || "";
+          $("ask-text").focus();
+        });
+      });
+
+      document.querySelectorAll("[data-delay]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("rem-delay").value = btn.getAttribute("data-delay") || "";
+          $("rem-due-at").value = "";
+        });
+      });
+
+      $("ask-text").addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          $("form-ask").requestSubmit();
+        }
+      });
+
+      $("form-ask").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const text = $("ask-text").value.trim();
+        if (!text) {
+          toast("请输入提问内容", "err");
+          return;
+        }
+        const speaker = $("ask-speaker").value.trim();
+        const btn = $("btn-ask");
+        btn.disabled = true;
+        try {
+          const payload = speaker ? { text, speaker } : { text };
+          await apiFetch("/api/ask", { method: "POST", body: JSON.stringify(payload) });
+          $("ask-text").value = "";
+          toast("已发送至 AI 队列，正在处理回复");
+          setTimeout(refreshAll, 500);
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("form-speak").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const text = $("speak-text").value.trim();
+        if (!text) {
+          toast("请输入播报文本", "err");
+          return;
+        }
+        const btn = $("btn-speak");
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/speak", {
+            method: "POST",
+            body: JSON.stringify({
+              text,
+              send_channel_message: $("speak-send-chat").checked
+            })
+          });
+          $("speak-text").value = "";
+          toast("已加入语音播报队列");
+          setTimeout(refreshAll, 400);
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("btn-stop").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/stop", { method: "POST", body: "{}" });
+          toast("已发送停止播报指令");
+          setTimeout(refreshAll, 300);
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      $("btn-ctx-compact").addEventListener("click", async () => {
+        const btn = $("btn-ctx-compact");
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/context/compact", { method: "POST" });
+          toast("已触发上下文压缩任务");
+          setTimeout(refreshAll, 400);
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("btn-ctx-clear").addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/context/clear", { method: "POST" });
+          if (res && res.context) renderContext(res.context);
+          toast("会话上下文已清空");
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+
+      $("form-rem").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const content = $("rem-content").value.trim();
+        const delayRaw = $("rem-delay").value.trim();
+        const dueAt = $("rem-due-at").value.trim();
+        if (!content) {
+          toast("请输入提醒内容", "err");
+          return;
+        }
+        const payload = { content };
+        if (delayRaw) {
+          payload.delay_seconds = Number(delayRaw);
+        } else if (dueAt) {
+          payload.due_at = dueAt;
+        } else {
+          toast("请填写延迟秒数或指定触发时间", "err");
+          return;
+        }
+        const btn = $("btn-rem-add");
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/reminders", { method: "POST", body: JSON.stringify(payload) });
+          $("rem-content").value = "";
+          $("rem-delay").value = "";
+          $("rem-due-at").value = "";
+          toast("定时提醒已创建");
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("kw-editor").addEventListener("input", updateKeywordStats);
+      $("kw-editor").addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          saveKeywords();
+        }
+      });
+      $("btn-kw-reload").addEventListener("click", () => loadKeywords(true));
+      $("btn-kw-save").addEventListener("click", saveKeywords);
+
+      $("btn-token").addEventListener("click", openTokenModal);
+      $("btn-auth-banner").addEventListener("click", openTokenModal);
+      $("btn-token-cancel").addEventListener("click", closeTokenModal);
+      $("btn-token-clear").addEventListener("click", () => {
+        $("token-input").value = "";
+        setToken("");
+        closeTokenModal();
+        toast("已清除本地 Token");
+        refreshAll();
+      });
+      $("btn-token-save").addEventListener("click", () => {
+        setToken($("token-input").value.trim());
+        closeTokenModal();
+        toast("Token 已保存");
+        state.keywordsLoaded = false;
+        refreshAll();
+      });
+      $("token-modal").addEventListener("click", (e) => {
+        if (e.target === $("token-modal")) closeTokenModal();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !$("token-modal").classList.contains("hidden")) {
+          closeTokenModal();
+        }
+      });
+
+      // Init
+      updateTokenButtonState();
+      refreshAll();
+      state.pollTimer = setInterval(refreshAll, POLL_INTERVAL_MS);
+    })();
+  </script>
 </body>
 </html>
