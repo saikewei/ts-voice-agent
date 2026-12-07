@@ -29,6 +29,7 @@ use crate::ts3::identity as ts_identity;
 use crate::ts3::tracker::ClientTracker;
 use crate::tts::cosyvoice::CosyVoiceTts;
 use crate::tts::TtsProvider;
+use crate::web;
 
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(500);
@@ -105,6 +106,20 @@ pub async fn run(cfg: Config) -> Result<()> {
     let (due_tx, mut due_rx) = mpsc::unbounded_channel::<Reminder>();
     let scheduler_handle = spawn_reminder_scheduler(reminders, due_tx, shutdown_rx.clone());
 
+    let web_handle = if cfg.web_enabled {
+        Some(
+            web::spawn_server(
+                &cfg.web_listen,
+                app_state.clone(),
+                cfg.web_token.clone(),
+                shutdown_rx.clone(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     let mut backoff_secs = cfg.reconnect_initial_secs;
 
     loop {
@@ -158,6 +173,9 @@ pub async fn run(cfg: Config) -> Result<()> {
         backoff_secs = (backoff_secs * 2).min(cfg.reconnect_max_secs);
     }
 
+    if let Some(wh) = web_handle {
+        let _ = wh.await;
+    }
     let _ = scheduler_handle.await;
     perception.shutdown();
     health::mark_disconnected(&cfg.health_file);

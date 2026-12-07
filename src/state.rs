@@ -1,6 +1,3 @@
-// Temporary allow for Commit 1 until the embedded Web console consumes all AppState fields in Commit 2.
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

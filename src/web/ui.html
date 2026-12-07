@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TS 语音助理控制台</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; display: grid; gap: 16px; }
+    .header {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--danger); display: inline-block; }
+    .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .pill {
+      font-size: 12px; padding: 3px 10px; border-radius: 999px;
+      background: #0f172a; border: 1px solid var(--border); color: var(--muted);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 15px; color: #f8fafc; }
+    .meta { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+    .switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+    label.sw {
+      display: flex; align-items: center; justify-content: space-between;
+      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 13px; cursor: pointer;
+    }
+    input[type="text"], input[type="number"], input[type="password"], textarea {
+      width: 100%; background: #0f172a; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 13px; font-family: inherit;
+    }
+    textarea { min-height: 92px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    button {
+      border: 0; border-radius: 8px; padding: 8px 14px; font-size: 13px;
+      font-weight: 600; cursor: pointer; background: var(--accent); color: #0f172a;
+      white-space: nowrap;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--danger); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
+    .item {
+      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 13px; display: flex; justify-content: space-between; gap: 10px; align-items: center;
+    }
+    .turn {
+      background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-size: 13px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .turn-head { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+    .err { color: #fca5a5; font-size: 12px; }
+    .toast { font-size: 12px; color: var(--ok); min-height: 18px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <div class="title">
+          <span id="conn-dot" class="dot"></span>
+          <span id="bot-title">TS 语音 AI 助理</span>
+          <span id="activity-pill" class="pill">idle</span>
+        </div>
+        <div class="meta" id="conn-meta">正在连接控制台接口...</div>
+      </div>
+      <div class="row">
+        <button class="secondary" onclick="promptToken()">设置 Token</button>
+        <button class="danger" onclick="stopPlayback()">停止播报</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>运行开关（实时生效）</h2>
+      <div class="switches">
+        <label class="sw"><span>免提唤醒 (KWS)</span><input type="checkbox" id="sw-kws" onchange="toggleSwitch('wake_kws_enabled', this.checked)" /></label>
+        <label class="sw"><span>密语直通 (Whisper)</span><input type="checkbox" id="sw-whisper" onchange="toggleSwitch('wake_whisper_enabled', this.checked)" /></label>
+        <label class="sw"><span>百炼联网搜索</span><input type="checkbox" id="sw-search" onchange="toggleSwitch('llm_enable_search', this.checked)" /></label>
+        <label class="sw"><span>唤醒“叮”提示音</span><input type="checkbox" id="sw-chime-wake" onchange="toggleSwitch('chime_on_wake', this.checked)" /></label>
+        <label class="sw"><span>密语“叮”提示音</span><input type="checkbox" id="sw-chime-whisper" onchange="toggleSwitch('chime_on_whisper', this.checked)" /></label>
+        <label class="sw"><span>本地回放调试模式</span><input type="checkbox" id="sw-echo" onchange="toggleSwitch('echo_mode', this.checked)" /></label>
+      </div>
+      <div id="toast" class="toast"></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>文字模拟对话（免开麦测试大模型 + 工具 + TTS）</h2>
+        <div class="row">
+          <input type="text" id="ask-input" placeholder="例如：帮我设一个1分钟后喝水的提醒 / 今天北京天气如何" onkeydown="if(event.key==='Enter')sendAsk()" />
+          <button onclick="sendAsk()">发送</button>
+        </div>
+        <h2>频道主动语音播报（测试 CosyVoice TTS）</h2>
+        <div class="row">
+          <input type="text" id="speak-input" placeholder="输入要播报到 TS 频道的话..." onkeydown="if(event.key==='Enter')sendSpeak()" />
+          <button class="secondary" onclick="sendSpeak()">播报</button>
+        </div>
+        <label style="font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:center;">
+          <input type="checkbox" id="speak-text-fallback" checked /> 同步发送频道文字消息
+        </label>
+      </div>
+
+      <div class="card">
+        <h2>提醒事项（Redis / 内存）</h2>
+        <div class="row">
+          <input type="text" id="rem-content" placeholder="提醒内容，如：起来喝水" />
+          <input type="number" id="rem-delay" value="60" min="1" style="width:96px;" title="延迟秒数" />
+          <button onclick="addReminder()">+ 秒后</button>
+        </div>
+        <div class="list" id="rem-list"></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>唤醒词热加载 (data/keywords.txt)</h2>
+        <textarea id="kw-editor" spellcheck="false"></textarea>
+        <div class="row" style="justify-content:space-between;">
+          <span class="meta" id="kw-path">保存后约 2 秒自动生效（提交前校验 tokens.txt）</span>
+          <button onclick="saveKeywords()">保存唤醒词</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>最近对话记录</h2>
+        <div class="list" id="turn-list"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+const TOKEN_KEY = 'ts_voice_agent_web_token';
+function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+function promptToken() {
+  const cur = getToken();
+  const next = window.prompt('请输入 TS_WEB_TOKEN（未配置留空即可）：', cur);
+  if (next !== null) {
+    localStorage.setItem(TOKEN_KEY, next.trim());
+    refreshAll();
+  }
+}
+function showToast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.color = isErr ? '#fca5a5' : '#22c55e';
+}
+async function api(path, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+  const tok = getToken();
+  if (tok) headers['Authorization'] = 'Bearer ' + tok;
+  const res = await fetch(path, Object.assign({}, opts, { headers }));
+  if (res.status === 401) {
+    showToast('鉴权失败，请点击右上角“设置 Token”', true);
+    throw new Error('unauthorized');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+function fmtUptime(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return `${h}h ${m}m ${sec}s`;
+}
+async function refreshStatus() {
+  const d = await api('/api/status');
+  const dot = document.getElementById('conn-dot');
+  dot.className = 'dot' + (d.connection.connected ? ' on' : '');
+  document.getElementById('bot-title').textContent = `${d.connection.nickname} (${d.connection.server_name || '未连接'})`;
+  document.getElementById('activity-pill').textContent = d.connection.activity;
+  const members = d.connection.members.length ? d.connection.members.join('、') : '仅自己';
+  const rss = d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MB` : 'N/A';
+  document.getElementById('conn-meta').textContent =
+    `频道: ${d.connection.channel_name || '-'} | 成员: ${members} | 活跃解码器: ${d.active_decoders} | 提醒: ${d.reminder_backend} | LLM: ${d.llm_configured ? d.chat_model : '未配置'} | TTS: ${d.tts_configured ? d.tts_model : '未配置'} | RSS: ${rss} | 运行: ${fmtUptime(d.uptime_secs)}`;
+  document.getElementById('sw-kws').checked = d.switches.wake_kws_enabled;
+  document.getElementById('sw-whisper').checked = d.switches.wake_whisper_enabled;
+  document.getElementById('sw-search').checked = d.switches.llm_enable_search;
+  document.getElementById('sw-chime-wake').checked = d.switches.chime_on_wake;
+  document.getElementById('sw-chime-whisper').checked = d.switches.chime_on_whisper;
+  document.getElementById('sw-echo').checked = d.switches.echo_mode;
+
+  const turnList = document.getElementById('turn-list');
+  turnList.innerHTML = '';
+  if (!d.recent_turns.length) {
+    turnList.innerHTML = '<div class="meta">暂无对话记录</div>';
+  } else {
+    for (const t of d.recent_turns) {
+      const div = document.createElement('div');
+      div.className = 'turn';
+      const head = document.createElement('div');
+      head.className = 'turn-head';
+      head.textContent = `${t.timestamp_cst} · ${t.speaker} (${t.trigger})`;
+      const q = document.createElement('div');
+      q.textContent = `问: ${t.input_summary}`;
+      const a = document.createElement('div');
+      a.textContent = t.reply ? `答: ${t.reply}` : '';
+      div.append(head, q, a);
+      if (t.tools_used && t.tools_used.length) {
+        const tl = document.createElement('div');
+        tl.className = 'meta';
+        tl.textContent = `工具: ${t.tools_used.join(', ')}`;
+        div.appendChild(tl);
+      }
+      if (t.error) {
+        const er = document.createElement('div');
+        er.className = 'err';
+        er.textContent = `错误: ${t.error}`;
+        div.appendChild(er);
+      }
+      turnList.appendChild(div);
+    }
+  }
+}
+async function refreshReminders() {
+  const d = await api('/api/reminders');
+  const box = document.getElementById('rem-list');
+  box.innerHTML = '';
+  if (!d.items.length) {
+    box.innerHTML = '<div class="meta">暂无待办提醒</div>';
+    return;
+  }
+  for (const r of d.items) {
+    const item = document.createElement('div');
+    item.className = 'item';
+    const left = document.createElement('div');
+    left.textContent = `#${r.id} [${r.due_at_cst}] (${r.creator}) ${r.content}`;
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    btn.textContent = '取消';
+    btn.onclick = () => cancelReminder(r.id);
+    item.append(left, btn);
+    box.appendChild(item);
+  }
+}
+async function loadKeywords() {
+  const d = await api('/api/keywords');
+  document.getElementById('kw-editor').value = d.content;
+  document.getElementById('kw-path').textContent = `路径: ${d.path}（保存后约 2 秒自动生效）`;
+}
+async function toggleSwitch(key, val) {
+  try {
+    await api('/api/switches', { method: 'POST', body: JSON.stringify({ [key]: val }) });
+    showToast(`已更新 ${key} = ${val}`);
+  } catch (e) { showToast(e.message, true); }
+}
+async function stopPlayback() {
+  try { await api('/api/stop', { method: 'POST' }); showToast('已发送停止播报指令'); }
+  catch (e) { showToast(e.message, true); }
+}
+async function sendAsk() {
+  const input = document.getElementById('ask-input');
+  const text = input.value.trim();
+  if (!text) return;
+  try {
+    await api('/api/ask', { method: 'POST', body: JSON.stringify({ text }) });
+    input.value = '';
+    showToast('已提交文字对话至大模型');
+    setTimeout(refreshStatus, 800);
+  } catch (e) { showToast(e.message, true); }
+}
+async function sendSpeak() {
+  const input = document.getElementById('speak-input');
+  const text = input.value.trim();
+  if (!text) return;
+  const fallback = document.getElementById('speak-text-fallback').checked;
+  try {
+    await api('/api/speak', { method: 'POST', body: JSON.stringify({ text, send_channel_message: fallback }) });
+    input.value = '';
+    showToast('已发送语音播报指令');
+  } catch (e) { showToast(e.message, true); }
+}
+async function addReminder() {
+  const contentEl = document.getElementById('rem-content');
+  const delayEl = document.getElementById('rem-delay');
+  const content = contentEl.value.trim();
+  const delay_seconds = parseInt(delayEl.value, 10);
+  if (!content || !delay_seconds) return;
+  try {
+    await api('/api/reminders', { method: 'POST', body: JSON.stringify({ content, delay_seconds }) });
+    contentEl.value = '';
+    showToast('提醒已创建');
+    refreshReminders();
+  } catch (e) { showToast(e.message, true); }
+}
+async function cancelReminder(id) {
+  try {
+    await api(`/api/reminders/${id}`, { method: 'DELETE' });
+    showToast(`已取消提醒 #${id}`);
+    refreshReminders();
+  } catch (e) { showToast(e.message, true); }
+}
+async function saveKeywords() {
+  const content = document.getElementById('kw-editor').value;
+  try {
+    const r = await api('/api/keywords', { method: 'PUT', body: JSON.stringify({ content }) });
+    showToast(`已保存 ${r.lines} 条唤醒词（约 2 秒内热加载）`);
+  } catch (e) { showToast(e.message, true); }
+}
+async function refreshAll() {
+  try {
+    await Promise.all([refreshStatus(), refreshReminders(), loadKeywords()]);
+  } catch (_) {}
+}
+refreshAll();
+setInterval(() => { refreshStatus().catch(() => {}); refreshReminders().catch(() => {}); }, 2500);
+</script>
+</body>
+</html>

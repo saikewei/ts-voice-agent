@@ -1,0 +1,542 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use anyhow::{bail, Context, Result};
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::reminder::{beijing_now, parse_due_time_cst};
+use crate::state::{
+    AppState, ConnectionSnapshot, ControlCommand, SwitchesPatch, SwitchesSnapshot, TurnRecord,
+};
+
+#[derive(Clone)]
+struct WebState {
+    app: AppState,
+    token: Option<String>,
+}
+
+/// Build the Axum router (shared between production server and unit tests).
+pub fn build_router(app: AppState, token: Option<String>) -> Router {
+    let web_state = WebState { app, token };
+
+    let api = Router::new()
+        .route("/status", get(get_status))
+        .route("/switches", post(post_switches))
+        .route("/stop", post(post_stop))
+        .route("/speak", post(post_speak))
+        .route("/ask", post(post_ask))
+        .route("/reminders", get(list_reminders).post(create_reminder))
+        .route("/reminders/{id}", delete(delete_reminder))
+        .route("/keywords", get(get_keywords).put(put_keywords))
+        .route_layer(middleware::from_fn_with_state(
+            web_state.clone(),
+            require_bearer_token,
+        ));
+
+    Router::new()
+        .route("/", get(index_html))
+        .nest("/api", api)
+        .with_state(web_state)
+}
+
+/// Bind and spawn the embedded Web console server until `shutdown_rx` becomes `true`.
+pub async fn spawn_server(
+    listen_addr: &str,
+    app: AppState,
+    token: Option<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>> {
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .with_context(|| format!("failed to bind Web console on {listen_addr}"))?;
+    tracing::info!(
+        listen = %listen_addr,
+        auth_enabled = token.is_some(),
+        "started embedded Web control panel"
+    );
+
+    let router = build_router(app, token);
+    let handle = tokio::spawn(async move {
+        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        if let Err(err) = server.await {
+            tracing::error!(error = %err, "Web console server stopped with error");
+        }
+    });
+
+    Ok(handle)
+}
+
+async fn require_bearer_token(State(state): State<WebState>, req: Request, next: Next) -> Response {
+    if let Some(expected) = &state.token {
+        let provided = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .map(str::trim);
+        if provided != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn index_html() -> Html<&'static str> {
+    Html(include_str!("ui.html"))
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    connection: ConnectionSnapshot,
+    uptime_secs: u64,
+    active_decoders: usize,
+    rss_kb: Option<u64>,
+    reminder_backend: &'static str,
+    llm_configured: bool,
+    chat_model: String,
+    tts_configured: bool,
+    tts_model: String,
+    tts_voice: String,
+    switches: SwitchesSnapshot,
+    recent_turns: Vec<TurnRecord>,
+}
+
+async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
+    let app = &state.app;
+    Json(StatusResponse {
+        connection: app.connection_snapshot(),
+        uptime_secs: app.started_at.elapsed().as_secs(),
+        active_decoders: app.active_decoders.load(Ordering::Relaxed),
+        rss_kb: read_process_rss_kb(),
+        reminder_backend: app.reminders.backend_name(),
+        llm_configured: app.llm_configured,
+        chat_model: app.chat_model.clone(),
+        tts_configured: app.tts_configured,
+        tts_model: app.tts_model.clone(),
+        tts_voice: app.tts_voice.clone(),
+        switches: app.switches.snapshot(),
+        recent_turns: app.recent_turns(),
+    })
+}
+
+async fn post_switches(
+    State(state): State<WebState>,
+    Json(patch): Json<SwitchesPatch>,
+) -> Json<SwitchesSnapshot> {
+    state.app.switches.apply_patch(&patch);
+    Json(state.app.switches.snapshot())
+}
+
+async fn post_stop(State(state): State<WebState>) -> impl IntoResponse {
+    if let Err(err) = state
+        .app
+        .control_tx
+        .send(ControlCommand::StopPlayback)
+        .await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct SpeakRequest {
+    text: String,
+    #[serde(default)]
+    send_channel_message: bool,
+}
+
+async fn post_speak(
+    State(state): State<WebState>,
+    Json(req): Json<SpeakRequest>,
+) -> impl IntoResponse {
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "text must not be empty");
+    }
+    if let Err(err) = state
+        .app
+        .control_tx
+        .send(ControlCommand::SpeakText {
+            text,
+            send_channel_message: req.send_channel_message,
+        })
+        .await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct AskRequest {
+    text: String,
+    speaker: Option<String>,
+}
+
+async fn post_ask(State(state): State<WebState>, Json(req): Json<AskRequest>) -> impl IntoResponse {
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "text must not be empty");
+    }
+    let speaker = req
+        .speaker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("控制台用户")
+        .to_string();
+
+    if let Err(err) = state
+        .app
+        .control_tx
+        .send(ControlCommand::AskText { speaker, text })
+        .await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn list_reminders(State(state): State<WebState>) -> impl IntoResponse {
+    match state.app.reminders.list_pending().await {
+        Ok(items) => (StatusCode::OK, Json(serde_json::json!({ "items": items }))).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateReminderRequest {
+    content: String,
+    creator: Option<String>,
+    delay_seconds: Option<i64>,
+    due_at: Option<String>,
+}
+
+async fn create_reminder(
+    State(state): State<WebState>,
+    Json(req): Json<CreateReminderRequest>,
+) -> impl IntoResponse {
+    let content = req.content.trim();
+    if content.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "content must not be empty");
+    }
+    let creator = req
+        .creator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("控制台");
+
+    let due_unix = match parse_due_time_cst(req.delay_seconds, req.due_at.as_deref(), beijing_now())
+    {
+        Ok(ts) => ts,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    match state.app.reminders.create(creator, content, due_unix).await {
+        Ok(rem) => (StatusCode::CREATED, Json(rem)).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn delete_reminder(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<u64>,
+) -> impl IntoResponse {
+    match state.app.reminders.cancel(id).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "cancelled": true })),
+        )
+            .into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, "reminder not found"),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(Serialize)]
+struct KeywordsResponse {
+    path: String,
+    content: String,
+}
+
+async fn get_keywords(State(state): State<WebState>) -> impl IntoResponse {
+    let path = &state.app.keywords_path;
+    let content = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    (
+        StatusCode::OK,
+        Json(KeywordsResponse {
+            path: path.display().to_string(),
+            content,
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateKeywordsRequest {
+    content: String,
+}
+
+async fn put_keywords(
+    State(state): State<WebState>,
+    Json(req): Json<UpdateKeywordsRequest>,
+) -> impl IntoResponse {
+    let tokens_file = state.app.kws_model_dir.join("tokens.txt");
+    let line_count = match validate_keywords_content(&req.content, &tokens_file) {
+        Ok(n) => n,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    if let Err(err) = write_atomic(&state.app.keywords_path, req.content.as_bytes()) {
+        return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "lines": line_count })),
+    )
+        .into_response()
+}
+
+fn validate_keywords_content(content: &str, tokens_path: &Path) -> Result<usize> {
+    let vocab = if tokens_path.is_file() {
+        let raw = fs::read_to_string(tokens_path)?;
+        let set: HashSet<String> = raw
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(ToOwned::to_owned)
+            .collect();
+        Some(set)
+    } else {
+        None
+    };
+
+    let mut active_lines = 0usize;
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        active_lines += 1;
+
+        let tokens_part = trimmed.split('@').next().unwrap_or("").trim();
+        if tokens_part.is_empty() {
+            bail!("line {} has no pinyin tokens before '@'", idx + 1);
+        }
+
+        if let Some(vocab) = &vocab {
+            for tok in tokens_part.split_whitespace() {
+                if !vocab.contains(tok) {
+                    bail!(
+                        "line {} contains unknown token '{}' not found in tokens.txt",
+                        idx + 1,
+                        tok
+                    );
+                }
+            }
+        }
+    }
+
+    if active_lines == 0 {
+        bail!("keywords content must contain at least one wake-word entry");
+    }
+
+    Ok(active_lines)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_rss_kb() -> Option<u64> {
+    let raw = fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
+    Some(rss_pages * 4)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_rss_kb() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::Method;
+    use tokio::sync::mpsc;
+    use tower::ServiceExt;
+
+    use crate::config::Config;
+    use crate::reminder::MemoryReminderStore;
+    use crate::state::RuntimeSwitches;
+
+    fn test_app_state(kw_path: std::path::PathBuf) -> AppState {
+        let mut cfg = Config::for_tests();
+        cfg.kws_keywords_path = kw_path;
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
+        let reminders = Arc::new(MemoryReminderStore::default());
+        AppState::new(
+            &cfg,
+            "test-uid".to_string(),
+            Arc::new(RuntimeSwitches::from_config(&cfg)),
+            Arc::new(AtomicUsize::new(0)),
+            reminders,
+            true,
+            true,
+            ctrl_tx,
+        )
+    }
+
+    #[tokio::test]
+    async fn enforces_bearer_auth_and_handles_crud_routes() {
+        let kw_path = std::env::temp_dir().join(format!(
+            "ts_voice_web_test_{}/keywords.txt",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(kw_path.parent().unwrap());
+
+        let app_state = test_app_state(kw_path.clone());
+        let router = build_router(app_state, Some("secret-token".to_string()));
+
+        // Missing token -> 401
+        let unauth_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized status -> 200
+        let ok_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Toggle switch -> 200
+        let sw_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/switches")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"wake_kws_enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sw_resp.status(), StatusCode::OK);
+
+        // Create reminder -> 201
+        let create_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/reminders")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"content":"测试提醒","delay_seconds":120}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+        // Delete reminder -> 200
+        let del_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/reminders/1")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        // Save keywords -> 200
+        let kw_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/keywords")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"content":"n ǐ h ǎo x iǎo x īng @你好小星\n"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kw_resp.status(), StatusCode::OK);
+        assert!(kw_path.exists());
+
+        let _ = fs::remove_dir_all(kw_path.parent().unwrap());
+    }
+}
