@@ -37,8 +37,9 @@ dashscope_chat_model = "qwen3.8-omni-flash"
 llm_enable_search = true
 llm_enable_thinking = false
 llm_timeout_secs = 45
-context_window_secs = 60
-context_max_turns = 6
+context_window_secs = 900
+context_max_turns = 20
+context_max_tokens = 16000
 
 tts_model = "cosyvoice-v2"
 tts_voice = "longxiaochun_v2"

@@ -160,6 +160,15 @@
       </div>
 
       <div class="card">
+        <h2>对话上下文（Responses 会话 + 自动压缩）</h2>
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+          <div class="meta" id="ctx-meta">加载中...</div>
+          <div class="row">
+            <button class="secondary" onclick="compactContext()">立即压缩</button>
+            <button class="danger" onclick="clearContext()">清空上下文</button>
+          </div>
+        </div>
+        <div class="meta" id="ctx-summary" style="display:none;background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:8px 10px;"></div>
         <h2>最近对话记录</h2>
         <div class="list" id="turn-list"></div>
       </div>
@@ -215,6 +224,22 @@ async function refreshStatus() {
   document.getElementById('sw-chime-wake').checked = d.switches.chime_on_wake;
   document.getElementById('sw-chime-whisper').checked = d.switches.chime_on_whisper;
   document.getElementById('sw-echo').checked = d.switches.echo_mode;
+
+  if (d.context) {
+    const c = d.context;
+    const stateTxt = c.compacting ? '压缩中...' : (c.active ? '会话活跃' : '全新话题');
+    const idleTxt = c.idle_remaining_secs !== null ? `${c.idle_remaining_secs}s 后超时` : `超时 ${c.idle_timeout_secs}s`;
+    document.getElementById('ctx-meta').textContent =
+      `${stateTxt} | 轮数: ${c.turn_count}/${c.max_turns} | Tokens: ${c.last_input_tokens}/${c.max_tokens} | ${idleTxt} | 已压缩: ${c.compaction_count}次`;
+    const sumEl = document.getElementById('ctx-summary');
+    if (c.compacted_summary) {
+      sumEl.style.display = 'block';
+      sumEl.textContent = `压缩摘要: ${c.compacted_summary}`;
+    } else {
+      sumEl.style.display = 'none';
+      sumEl.textContent = '';
+    }
+  }
 
   const turnList = document.getElementById('turn-list');
   turnList.innerHTML = '';
@@ -331,6 +356,20 @@ async function saveKeywords() {
   try {
     const r = await api('/api/keywords', { method: 'PUT', body: JSON.stringify({ content }) });
     showToast(`已保存 ${r.lines} 条唤醒词（约 2 秒内热加载）`);
+  } catch (e) { showToast(e.message, true); }
+}
+async function clearContext() {
+  try {
+    await api('/api/context/clear', { method: 'POST' });
+    showToast('已清空对话上下文，下一轮开启全新话题');
+    refreshStatus();
+  } catch (e) { showToast(e.message, true); }
+}
+async function compactContext() {
+  try {
+    await api('/api/context/compact', { method: 'POST' });
+    showToast('已触发后台对话压缩');
+    setTimeout(refreshStatus, 1000);
   } catch (e) { showToast(e.message, true); }
 }
 async function refreshAll() {

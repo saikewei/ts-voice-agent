@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::config::Config;
+use crate::llm::{ContextSnapshot, SessionContext};
 use crate::reminder::{format_cst, ReminderStore};
 
 const MAX_RECENT_TURNS: usize = 30;
@@ -130,6 +131,8 @@ pub enum ControlCommand {
         speaker: String,
         text: String,
     },
+    ClearContext,
+    CompactContext,
 }
 
 /// Shared application state used by the TS3 loop and the embedded Web console.
@@ -147,6 +150,7 @@ pub struct AppState {
     pub tts_model: String,
     pub tts_voice: String,
     pub control_tx: mpsc::Sender<ControlCommand>,
+    pub context: Arc<Mutex<SessionContext>>,
     conn: Arc<Mutex<ConnectionSnapshot>>,
     turns: Arc<Mutex<VecDeque<TurnRecord>>>,
 }
@@ -176,6 +180,11 @@ impl AppState {
             tts_model: cfg.tts_model.clone(),
             tts_voice: cfg.tts_voice.clone(),
             control_tx,
+            context: Arc::new(Mutex::new(SessionContext::new(
+                cfg.context_window_secs,
+                cfg.context_max_turns,
+                cfg.context_max_tokens,
+            ))),
             conn: Arc::new(Mutex::new(ConnectionSnapshot {
                 connected: false,
                 server_name: String::new(),
@@ -255,5 +264,12 @@ impl AppState {
             .iter()
             .cloned()
             .collect()
+    }
+
+    pub fn context_snapshot(&self) -> ContextSnapshot {
+        self.context
+            .lock()
+            .expect("context lock poisoned")
+            .snapshot()
     }
 }

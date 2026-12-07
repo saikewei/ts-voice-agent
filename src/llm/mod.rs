@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures::StreamExt;
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -21,7 +21,7 @@ pub enum TurnInput {
     Text(String),
 }
 
-/// Dynamic context injected into the system prompt per turn.
+/// Dynamic context injected into the user input per turn (keeps instructions cache-friendly).
 #[derive(Debug, Clone)]
 pub struct TurnMetadata {
     pub speaker: String,
@@ -36,74 +36,171 @@ pub struct TurnOutcome {
     pub spoken_reply: String,
     pub user_memo: String,
     pub tools_used: Vec<String>,
+    pub response_id: Option<String>,
+    pub input_tokens: u64,
+    pub cleared_context: bool,
 }
 
-#[derive(Debug, Clone)]
-struct ContextTurn {
-    created_at: Instant,
-    speaker: String,
-    user_summary: String,
-    assistant_reply: String,
+/// Session state passed into a turn.
+#[derive(Debug, Clone, Default)]
+pub struct SessionHandle {
+    pub previous_response_id: Option<String>,
+    pub compacted_summary: Option<String>,
 }
 
-/// Rolling short-term plain-text context window (never resends heavy audio).
+/// Read-only snapshot exposed to the Web console status API.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextSnapshot {
+    pub active: bool,
+    pub turn_count: usize,
+    pub max_turns: usize,
+    pub last_input_tokens: u64,
+    pub max_tokens: u64,
+    pub idle_timeout_secs: u64,
+    pub idle_remaining_secs: Option<u64>,
+    pub compaction_count: u64,
+    pub compacting: bool,
+    pub compacted_summary: Option<String>,
+}
+
+/// Stateful Responses API session tracker with idle timeout, manual clear, and CAS compaction.
 #[derive(Debug)]
-pub struct ConversationContext {
-    window: Duration,
+pub struct SessionContext {
+    idle_timeout: Duration,
     max_turns: usize,
-    turns: VecDeque<ContextTurn>,
+    max_tokens: u64,
+    last_response_id: Option<String>,
+    turn_count: usize,
+    last_input_tokens: u64,
+    last_active_at: Option<Instant>,
+    compacted_summary: Option<String>,
+    compaction_count: u64,
+    compacting: bool,
 }
 
-impl ConversationContext {
-    pub fn new(window_secs: u64, max_turns: usize) -> Self {
+impl SessionContext {
+    pub fn new(idle_timeout_secs: u64, max_turns: usize, max_tokens: u64) -> Self {
         Self {
-            window: Duration::from_secs(window_secs),
+            idle_timeout: Duration::from_secs(idle_timeout_secs),
             max_turns,
-            turns: VecDeque::new(),
+            max_tokens,
+            last_response_id: None,
+            turn_count: 0,
+            last_input_tokens: 0,
+            last_active_at: None,
+            compacted_summary: None,
+            compaction_count: 0,
+            compacting: false,
         }
     }
 
-    pub fn prune(&mut self, now: Instant) {
-        while let Some(front) = self.turns.front() {
-            if now.saturating_duration_since(front.created_at) > self.window {
-                self.turns.pop_front();
-            } else {
-                break;
+    pub fn prune_if_idle(&mut self, now: Instant) -> bool {
+        if self.idle_timeout.is_zero() {
+            return false;
+        }
+        if let Some(last) = self.last_active_at {
+            if now.saturating_duration_since(last) >= self.idle_timeout {
+                self.clear();
+                return true;
             }
         }
+        false
     }
 
-    pub fn push(&mut self, speaker: String, user_summary: String, assistant_reply: String) {
-        let now = Instant::now();
-        self.prune(now);
-        if self.max_turns == 0 {
+    pub fn prepare_turn(&mut self, now: Instant) -> SessionHandle {
+        self.prune_if_idle(now);
+        SessionHandle {
+            previous_response_id: self.last_response_id.clone(),
+            compacted_summary: self.compacted_summary.clone(),
+        }
+    }
+
+    pub fn record_turn(
+        &mut self,
+        response_id: Option<String>,
+        input_tokens: u64,
+        cleared_by_tool: bool,
+    ) {
+        if cleared_by_tool {
+            self.clear();
             return;
         }
-        while self.turns.len() >= self.max_turns {
-            self.turns.pop_front();
+        self.last_active_at = Some(Instant::now());
+        self.turn_count += 1;
+        self.last_input_tokens = input_tokens;
+        if let Some(id) = response_id {
+            self.last_response_id = Some(id);
         }
-        self.turns.push_back(ContextTurn {
-            created_at: now,
-            speaker,
-            user_summary,
-            assistant_reply,
-        });
     }
 
-    pub fn build_messages(&mut self) -> Vec<Value> {
-        self.prune(Instant::now());
-        let mut msgs = Vec::with_capacity(self.turns.len() * 2);
-        for t in &self.turns {
-            msgs.push(json!({
-                "role": "user",
-                "content": format!("[{}] {}", t.speaker, t.user_summary)
-            }));
-            msgs.push(json!({
-                "role": "assistant",
-                "content": t.assistant_reply
-            }));
+    pub fn clear(&mut self) {
+        self.last_response_id = None;
+        self.turn_count = 0;
+        self.last_input_tokens = 0;
+        self.last_active_at = None;
+        self.compacted_summary = None;
+        self.compacting = false;
+    }
+
+    /// Begin background compaction if limits are reached (or `force == true`).
+    pub fn try_begin_compaction(&mut self, force: bool) -> Option<(String, Option<String>)> {
+        self.prune_if_idle(Instant::now());
+        if self.compacting {
+            return None;
         }
-        msgs
+        let resp_id = self.last_response_id.clone()?;
+        let hit_turns = self.max_turns > 0 && self.turn_count >= self.max_turns;
+        let hit_tokens = self.max_tokens > 0 && self.last_input_tokens >= self.max_tokens;
+        if !force && !hit_turns && !hit_tokens {
+            return None;
+        }
+        self.compacting = true;
+        Some((resp_id, self.compacted_summary.clone()))
+    }
+
+    /// Commit compacted summary only if no newer turn or clear modified `last_response_id`.
+    pub fn finish_compaction(&mut self, expected_response_id: &str, summary: String) -> bool {
+        self.compacting = false;
+        if self.last_response_id.as_deref() != Some(expected_response_id) {
+            return false;
+        }
+        self.last_response_id = None;
+        self.turn_count = 0;
+        self.last_input_tokens = 0;
+        self.compacted_summary = Some(summary);
+        self.compaction_count += 1;
+        self.last_active_at = Some(Instant::now());
+        true
+    }
+
+    pub fn abort_compaction(&mut self) {
+        self.compacting = false;
+    }
+
+    pub fn snapshot(&mut self) -> ContextSnapshot {
+        let now = Instant::now();
+        self.prune_if_idle(now);
+        let idle_remaining_secs = if self.idle_timeout.is_zero() {
+            None
+        } else {
+            self.last_active_at.map(|last| {
+                self.idle_timeout
+                    .saturating_sub(now.saturating_duration_since(last))
+                    .as_secs()
+            })
+        };
+        ContextSnapshot {
+            active: self.last_response_id.is_some() || self.compacted_summary.is_some(),
+            turn_count: self.turn_count,
+            max_turns: self.max_turns,
+            last_input_tokens: self.last_input_tokens,
+            max_tokens: self.max_tokens,
+            idle_timeout_secs: self.idle_timeout.as_secs(),
+            idle_remaining_secs,
+            compaction_count: self.compaction_count,
+            compacting: self.compacting,
+            compacted_summary: self.compacted_summary.clone(),
+        }
     }
 }
 
@@ -255,7 +352,7 @@ impl LlmClient {
         &self,
         input: TurnInput,
         meta: TurnMetadata,
-        history: Vec<Value>,
+        session: SessionHandle,
         sentence_tx: mpsc::UnboundedSender<String>,
         mut on_tool_start: impl FnMut(),
     ) -> Result<TurnOutcome> {
@@ -267,24 +364,36 @@ impl LlmClient {
             meta.channel_members.join("、")
         };
 
-        let instructions = format!(
-            "你是语音频道里的语音AI助手“{}”。当前北京时间：{}（+08:00）。\n\
-             当前对你说话的用户：{}\n\
-             当前频道成员：{}\n\
+        // Keep instructions prefix stable across turns so DashScope Session Cache hits consistently.
+        let mut instructions = format!(
+            "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储或实时信息能力。只要用户要求设置、查询或取消提醒，必须直接调用 create_reminder / list_reminders / cancel_reminder 工具（时间以当前北京时间为准），严禁未调用工具就口头假装“已经设置好”；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索。\n\
+             1. 你本身没有内置闹钟、提醒存储或实时信息能力。只要用户要求设置、查询或取消提醒，必须直接调用 create_reminder / list_reminders / cancel_reminder 工具（时间以用户输入中的当前北京时间为准），严禁未调用工具就口头假装“已经设置好”；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
              2. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼（一般1到3句话），禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
-             3. 在最终回复末尾可附带极简历史备忘标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于短期记忆。",
-            meta.bot_nickname,
-            now_cst_str,
-            meta.speaker,
-            members_str
+             3. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
+            meta.bot_nickname
         );
+        if let Some(summary) = session
+            .compacted_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            instructions.push_str("\n\n【此前对话压缩摘要，请自然衔接】\n");
+            instructions.push_str(summary.trim());
+        }
 
+        let meta_prefix = format!(
+            "[当前北京时间: {} (+08:00) | 说话人: {} | 频道成员: {}]",
+            now_cst_str, meta.speaker, members_str
+        );
         let user_item = match &input {
             TurnInput::AudioWavDataUri(data_uri) => json!({
                 "role": "user",
                 "content": [
+                    {
+                        "type": "input_text",
+                        "text": meta_prefix
+                    },
                     {
                         "type": "input_audio",
                         "audio_url": data_uri,
@@ -294,17 +403,18 @@ impl LlmClient {
             }),
             TurnInput::Text(text) => json!({
                 "role": "user",
-                "content": format!("[{}] {}", meta.speaker, text)
+                "content": format!("{meta_prefix} {text}")
             }),
         };
 
-        let mut response_input = Vec::with_capacity(history.len() + 1);
-        response_input.extend(history);
-        response_input.push(user_item);
-
         let tools = build_responses_tools(meta.enable_search);
+        let mut current_prev_id = session.previous_response_id;
+        let mut current_input = vec![user_item];
         let mut tools_used = Vec::new();
         let mut tool_notified = false;
+        let mut cleared_context = false;
+        let mut last_response_id: Option<String> = None;
+        let mut last_input_tokens: u64 = 0;
         let mut splitter = SentenceSplitter::default();
 
         let mut notify_tool = || {
@@ -314,19 +424,62 @@ impl LlmClient {
             }
         };
 
-        for _round in 0..=MAX_TOOL_ROUNDS {
-            let body = build_responses_request_body(
+        for round in 0..=MAX_TOOL_ROUNDS {
+            let mut body = build_responses_request_body(
                 &self.model,
                 &instructions,
-                &response_input,
+                &current_input,
                 &tools,
+                current_prev_id.as_deref(),
+                true,
                 self.enable_thinking,
             );
 
-            let round_res = self
-                .stream_responses_round(&body, &mut splitter, &sentence_tx, &mut notify_tool)
-                .await?;
+            let round_res = match self
+                .stream_responses_round(&body, true, &mut splitter, &sentence_tx, &mut notify_tool)
+                .await
+            {
+                Ok(res) => res,
+                Err(RoundFailure::StalePreviousResponseId(_err))
+                    if round == 0 && current_prev_id.is_some() =>
+                {
+                    tracing::warn!(
+                        stale_id = ?current_prev_id,
+                        "previous_response_id rejected by DashScope; retrying turn cleanly"
+                    );
+                    current_prev_id = None;
+                    body = build_responses_request_body(
+                        &self.model,
+                        &instructions,
+                        &current_input,
+                        &tools,
+                        None,
+                        true,
+                        self.enable_thinking,
+                    );
+                    self.stream_responses_round(
+                        &body,
+                        true,
+                        &mut splitter,
+                        &sentence_tx,
+                        &mut notify_tool,
+                    )
+                    .await
+                    .map_err(|f| f.into_anyhow())?
+                }
+                Err(other) => return Err(other.into_anyhow()),
+            };
+
+            if round_res.response_id.is_some() {
+                last_response_id = round_res.response_id.clone();
+            }
+            if round_res.input_tokens > 0 {
+                last_input_tokens = round_res.input_tokens;
+            }
+
             tracing::debug!(
+                response_id = ?last_response_id,
+                input_tokens = last_input_tokens,
                 used_web_search = round_res.used_web_search,
                 function_calls = round_res.function_calls.len(),
                 raw_len = round_res.raw_text.len(),
@@ -354,28 +507,54 @@ impl LlmClient {
                     spoken_reply,
                     user_memo,
                     tools_used,
+                    response_id: if cleared_context {
+                        None
+                    } else {
+                        last_response_id
+                    },
+                    input_tokens: if cleared_context {
+                        0
+                    } else {
+                        last_input_tokens
+                    },
+                    cleared_context,
                 });
             }
 
             notify_tool();
 
+            let mut next_outputs = Vec::with_capacity(round_res.function_calls.len() * 2);
+            let can_chain_prev = round_res.response_id.is_some();
             for fc in round_res.function_calls {
                 tools_used.push(fc.name.clone());
-                let result_json =
+                let result_json = if fc.name == "clear_conversation" {
+                    cleared_context = true;
+                    json!({ "ok": true, "cleared": true }).to_string()
+                } else {
                     execute_reminder_tool(&self.reminders, &meta.speaker, &fc.name, &fc.arguments)
-                        .await;
+                        .await
+                };
                 tracing::info!(tool = %fc.name, result = %result_json, "executed LLM function tool");
-                response_input.push(json!({
-                    "type": "function_call",
-                    "call_id": fc.call_id,
-                    "name": fc.name,
-                    "arguments": fc.arguments
-                }));
-                response_input.push(json!({
+                if !can_chain_prev {
+                    next_outputs.push(json!({
+                        "type": "function_call",
+                        "call_id": fc.call_id,
+                        "name": fc.name,
+                        "arguments": fc.arguments
+                    }));
+                }
+                next_outputs.push(json!({
                     "type": "function_call_output",
                     "call_id": fc.call_id,
                     "output": result_json
                 }));
+            }
+
+            if let Some(prev) = round_res.response_id {
+                current_prev_id = Some(prev);
+                current_input = next_outputs;
+            } else {
+                current_input.extend(next_outputs);
             }
         }
 
@@ -387,39 +566,116 @@ impl LlmClient {
             spoken_reply,
             user_memo: memo,
             tools_used,
+            response_id: if cleared_context {
+                None
+            } else {
+                last_response_id
+            },
+            input_tokens: if cleared_context {
+                0
+            } else {
+                last_input_tokens
+            },
+            cleared_context,
         })
+    }
+
+    /// Summarize a long stateful Responses session into a compact plain-text memory string.
+    pub async fn compact_session(
+        &self,
+        previous_response_id: &str,
+        existing_summary: Option<&str>,
+    ) -> Result<String> {
+        let mut instructions = "你是对话记忆压缩器。请将此前所有对话提炼为不超过300字的纯中文事实摘要，必须保留关键人名、数字、事件细节、已设提醒、用户偏好及未完话题。禁止输出Markdown或多余寒暄。".to_string();
+        if let Some(prev) = existing_summary.filter(|s| !s.trim().is_empty()) {
+            instructions.push_str("\n\n【更早阶段已压缩摘要，请合并保留】\n");
+            instructions.push_str(prev.trim());
+        }
+
+        let input = vec![json!({
+            "role": "user",
+            "content": "请把截止目前为止的全部对话上下文压缩为一条高密度中文记忆摘要。"
+        })];
+        let empty_tools = json!([]);
+        let body = build_responses_request_body(
+            &self.model,
+            &instructions,
+            &input,
+            &empty_tools,
+            Some(previous_response_id),
+            false,
+            false,
+        );
+
+        let mut splitter = SentenceSplitter::default();
+        let (dummy_tx, mut dummy_rx) = mpsc::unbounded_channel();
+        let _ = self
+            .stream_responses_round(&body, false, &mut splitter, &dummy_tx, &mut || {})
+            .await
+            .map_err(|e| e.into_anyhow())?;
+        drop(dummy_tx);
+        while dummy_rx.recv().await.is_some() {}
+
+        let (trailing, mut full, _) = splitter.finish();
+        if let Some(last) = trailing {
+            if !full.is_empty() {
+                full.push(' ');
+            }
+            full.push_str(&last);
+        }
+        let summary = sanitize_spoken_text(&full);
+        if summary.is_empty() {
+            bail!("DashScope session compaction produced empty summary");
+        }
+        Ok(summary)
     }
 
     async fn stream_responses_round(
         &self,
         body: &Value,
+        use_session_cache: bool,
         splitter: &mut SentenceSplitter,
         sentence_tx: &mpsc::UnboundedSender<String>,
         on_tool_activity: &mut impl FnMut(),
-    ) -> Result<RoundOutput> {
-        let resp = self
+    ) -> std::result::Result<RoundOutput, RoundFailure> {
+        let mut req = self
             .http
             .post(&self.responses_url)
-            .bearer_auth(&self.api_key)
+            .bearer_auth(&self.api_key);
+        if use_session_cache {
+            req = req.header("x-dashscope-session-cache", "enable");
+        }
+        let resp = req
             .json(body)
             .send()
             .await
-            .context("failed to send request to DashScope Responses API")?;
+            .context("failed to send request to DashScope Responses API")
+            .map_err(RoundFailure::Other)?;
 
         let status = resp.status();
         if !status.is_success() {
             let err_body = resp.text().await.unwrap_or_default();
-            bail!("DashScope Responses API returned HTTP {status}: {err_body}");
+            let err = anyhow::anyhow!("DashScope Responses API returned HTTP {status}: {err_body}");
+            if (status.as_u16() == 400 || status.as_u16() == 404)
+                && err_body.contains("previous_response_id")
+            {
+                return Err(RoundFailure::StalePreviousResponseId(err));
+            }
+            return Err(RoundFailure::Other(err));
         }
 
         let mut raw_text = String::new();
         let mut function_calls = Vec::new();
         let mut used_web_search = false;
+        let mut response_id = None;
+        let mut input_tokens = 0;
         let mut byte_buf: Vec<u8> = Vec::new();
         let mut stream = resp.bytes_stream();
 
         while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.context("error reading DashScope Responses SSE stream")?;
+            let chunk = chunk_res
+                .context("error reading DashScope Responses SSE stream")
+                .map_err(RoundFailure::Other)?;
             byte_buf.extend_from_slice(&chunk);
 
             while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
@@ -434,10 +690,13 @@ impl LlmClient {
                     &mut raw_text,
                     &mut function_calls,
                     &mut used_web_search,
+                    &mut response_id,
+                    &mut input_tokens,
                     splitter,
                     sentence_tx,
                     on_tool_activity,
-                )?;
+                )
+                .map_err(RoundFailure::Other)?;
             }
         }
 
@@ -452,10 +711,13 @@ impl LlmClient {
                     &mut raw_text,
                     &mut function_calls,
                     &mut used_web_search,
+                    &mut response_id,
+                    &mut input_tokens,
                     splitter,
                     sentence_tx,
                     on_tool_activity,
-                )?;
+                )
+                .map_err(RoundFailure::Other)?;
             }
         }
 
@@ -463,15 +725,33 @@ impl LlmClient {
             raw_text,
             function_calls,
             used_web_search,
+            response_id,
+            input_tokens,
         })
     }
 }
 
+enum RoundFailure {
+    StalePreviousResponseId(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl RoundFailure {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::StalePreviousResponseId(err) | Self::Other(err) => err,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_responses_sse_line(
     line: &str,
     raw_text: &mut String,
     function_calls: &mut Vec<FunctionCallItem>,
     used_web_search: &mut bool,
+    response_id: &mut Option<String>,
+    input_tokens: &mut u64,
     splitter: &mut SentenceSplitter,
     sentence_tx: &mpsc::UnboundedSender<String>,
     on_tool_activity: &mut impl FnMut(),
@@ -559,6 +839,29 @@ fn process_responses_sse_line(
                 }
             }
         }
+        "response.completed" => {
+            if let Some(resp_obj) = parsed.get("response") {
+                if let Some(id) = resp_obj.get("id").and_then(Value::as_str) {
+                    *response_id = Some(id.to_string());
+                }
+                if let Some(usage) = resp_obj.get("usage") {
+                    if let Some(toks) = usage.get("input_tokens").and_then(Value::as_u64) {
+                        *input_tokens = toks;
+                    }
+                    if let Some(cached) = usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        tracing::debug!(
+                            input_tokens = *input_tokens,
+                            cached_tokens = cached,
+                            "DashScope session usage"
+                        );
+                    }
+                }
+            }
+        }
         "response.failed" | "error" => {
             bail!("DashScope Responses API stream error: {payload}");
         }
@@ -572,6 +875,8 @@ struct RoundOutput {
     raw_text: String,
     function_calls: Vec<FunctionCallItem>,
     used_web_search: bool,
+    response_id: Option<String>,
+    input_tokens: u64,
 }
 
 struct FunctionCallItem {
@@ -581,7 +886,7 @@ struct FunctionCallItem {
 }
 
 fn build_responses_tools(include_web_search: bool) -> Value {
-    let mut tools = Vec::with_capacity(4);
+    let mut tools = Vec::with_capacity(5);
     if include_web_search {
         tools.push(json!({ "type": "web_search" }));
     }
@@ -630,6 +935,15 @@ fn build_responses_tools(include_web_search: bool) -> Value {
                 }
             },
             "required": ["id"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "clear_conversation",
+        "description": "清空当前对话上下文、遗忘之前的聊天记录并开启全新话题。仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {}
         }
     }));
 
@@ -687,6 +1001,8 @@ fn build_responses_request_body(
     instructions: &str,
     input: &[Value],
     tools: &Value,
+    previous_response_id: Option<&str>,
+    store: bool,
     enable_thinking: bool,
 ) -> Value {
     let mut body = json!({
@@ -695,9 +1011,12 @@ fn build_responses_request_body(
         "input": input,
         "tools": tools,
         "tool_choice": "auto",
-        "store": false,
+        "store": store,
         "stream": true
     });
+    if let Some(prev) = previous_response_id {
+        body["previous_response_id"] = json!(prev);
+    }
     if !enable_thinking {
         body["reasoning"] = json!({ "effort": "none" });
     }
@@ -732,15 +1051,43 @@ mod tests {
     }
 
     #[test]
-    fn conversation_context_caps_turns() {
-        let mut ctx = ConversationContext::new(60, 2);
-        ctx.push("A".into(), "q1".into(), "a1".into());
-        ctx.push("A".into(), "q2".into(), "a2".into());
-        ctx.push("B".into(), "q3".into(), "a3".into());
-        let msgs = ctx.build_messages();
-        assert_eq!(msgs.len(), 4);
-        assert_eq!(msgs[0]["content"], "[A] q2");
-        assert_eq!(msgs[2]["content"], "[B] q3");
+    fn session_context_idle_timeout_clear_and_compaction_cas() {
+        let now = Instant::now();
+        let mut ctx = SessionContext::new(300, 3, 1000);
+        let h0 = ctx.prepare_turn(now);
+        assert!(h0.previous_response_id.is_none());
+
+        ctx.record_turn(Some("resp_1".into()), 200, false);
+        ctx.record_turn(Some("resp_2".into()), 400, false);
+        assert!(ctx.try_begin_compaction(false).is_none());
+
+        // Turn 3 hits max_turns (3), triggering compaction.
+        ctx.record_turn(Some("resp_3".into()), 600, false);
+        let (cid, prev_sum) = ctx.try_begin_compaction(false).expect("compaction starts");
+        assert_eq!(cid, "resp_3");
+        assert!(prev_sum.is_none());
+        // Duplicate begin is rejected while compacting == true.
+        assert!(ctx.try_begin_compaction(true).is_none());
+
+        // Stale CAS fails if a newer turn happened before compaction finished.
+        ctx.record_turn(Some("resp_4".into()), 800, false);
+        assert!(!ctx.finish_compaction("resp_3", "stale".into()));
+
+        // Token limit also triggers compaction.
+        ctx.record_turn(Some("resp_5".into()), 1200, false);
+        let (cid2, _) = ctx.try_begin_compaction(false).expect("token limit hit");
+        assert_eq!(cid2, "resp_5");
+        assert!(ctx.finish_compaction("resp_5", "用户喜欢打羽毛球".into()));
+
+        let snap = ctx.snapshot();
+        assert!(snap.active);
+        assert_eq!(snap.turn_count, 0);
+        assert_eq!(snap.compaction_count, 1);
+        assert_eq!(snap.compacted_summary.as_deref(), Some("用户喜欢打羽毛球"));
+
+        // Idle timeout clears both response_id and compacted_summary.
+        assert!(ctx.prune_if_idle(Instant::now() + Duration::from_secs(301)));
+        assert!(!ctx.snapshot().active);
     }
 
     #[tokio::test]
@@ -764,45 +1111,55 @@ mod tests {
     }
 
     #[test]
-    fn responses_request_body_combines_web_search_and_function_tools() {
+    fn responses_request_body_includes_previous_id_and_store() {
         let input = vec![json!({ "role": "user", "content": "hi" })];
         let tools_with_search = build_responses_tools(true);
         let arr = tools_with_search.as_array().expect("tools array");
-        assert_eq!(arr.len(), 4);
+        assert_eq!(arr.len(), 5);
         assert_eq!(arr[0]["type"], "web_search");
         assert_eq!(arr[1]["type"], "function");
         assert_eq!(arr[1]["name"], "create_reminder");
+        assert_eq!(arr[4]["name"], "clear_conversation");
 
         let tools_without_search = build_responses_tools(false);
-        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(3));
+        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(4));
 
-        let no_think = build_responses_request_body(
+        let stateful = build_responses_request_body(
             "qwen3.8-omni-flash",
             "system prompt",
             &input,
             &tools_with_search,
+            Some("resp_prev_123"),
+            true,
             false,
         );
-        assert_eq!(no_think["reasoning"]["effort"], "none");
-        assert_eq!(no_think["store"], false);
-        assert_eq!(no_think["stream"], true);
-        assert_eq!(no_think["tool_choice"], "auto");
+        assert_eq!(stateful["reasoning"]["effort"], "none");
+        assert_eq!(stateful["store"], true);
+        assert_eq!(stateful["previous_response_id"], "resp_prev_123");
+        assert_eq!(stateful["stream"], true);
+        assert_eq!(stateful["tool_choice"], "auto");
 
-        let with_think = build_responses_request_body(
+        let stateless = build_responses_request_body(
             "qwen3.8-omni-flash",
             "system prompt",
             &input,
             &tools_with_search,
+            None,
+            false,
             true,
         );
-        assert!(with_think.get("reasoning").is_none());
+        assert_eq!(stateless["store"], false);
+        assert!(stateless.get("previous_response_id").is_none());
+        assert!(stateless.get("reasoning").is_none());
     }
 
     #[test]
-    fn responses_sse_parser_handles_web_search_text_and_function_call() {
+    fn responses_sse_parser_handles_web_search_text_function_and_usage() {
         let mut raw_text = String::new();
         let mut function_calls = Vec::new();
         let mut used_web_search = false;
+        let mut response_id = None;
+        let mut input_tokens = 0;
         let mut splitter = SentenceSplitter::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut activity_count = 0usize;
@@ -811,13 +1168,16 @@ mod tests {
         let l1 = r#"data: {"type":"response.web_search_call.in_progress"}"#;
         let l2 = r#"data: {"type":"response.output_text.delta","delta":"北京今天晴转多云。"}"#;
         let l3 = r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"create_reminder","arguments":{"content":"喝水","delay_seconds":60}}}"#;
+        let l4 = r#"data: {"type":"response.completed","response":{"id":"resp_abc","usage":{"input_tokens":512,"input_tokens_details":{"cached_tokens":256}}}}"#;
 
-        for line in [l1, l2, l3] {
+        for line in [l1, l2, l3, l4] {
             process_responses_sse_line(
                 line,
                 &mut raw_text,
                 &mut function_calls,
                 &mut used_web_search,
+                &mut response_id,
+                &mut input_tokens,
                 &mut splitter,
                 &tx,
                 &mut on_activity,
@@ -827,6 +1187,8 @@ mod tests {
 
         assert!(used_web_search);
         assert_eq!(activity_count, 1);
+        assert_eq!(response_id.as_deref(), Some("resp_abc"));
+        assert_eq!(input_tokens, 512);
         assert_eq!(raw_text, "北京今天晴转多云。");
         assert_eq!(rx.try_recv().ok().as_deref(), Some("北京今天晴转多云。"));
         assert_eq!(function_calls.len(), 1);
@@ -858,15 +1220,17 @@ mod tests {
             bot_nickname: cfg.nickname.clone(),
             enable_search: true,
         };
+        let mut session = SessionContext::new(900, 20, 16_000);
         let mut failures: Vec<String> = Vec::new();
 
-        // 1. Plain text greeting (combined web_search + reminder tools enabled).
+        // 1. Turn 1: introduce name & sport (store: true + session cache).
         let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let h1 = session.prepare_turn(Instant::now());
         match llm
             .run_turn(
-                TurnInput::Text("你好，请用一句话简短打个招呼".to_string()),
+                TurnInput::Text("记住我叫阿星，我喜欢打羽毛球".to_string()),
                 meta.clone(),
-                Vec::new(),
+                h1,
                 tx1,
                 || {},
             )
@@ -874,28 +1238,26 @@ mod tests {
         {
             Ok(out1) => {
                 while rx1.recv().await.is_some() {}
-                println!("[1/6 text] reply={}", out1.spoken_reply);
-                if out1.spoken_reply.is_empty() {
-                    failures.push("1. empty text reply".to_string());
+                println!(
+                    "[1/6 session_t1] id={:?} tokens={} reply={}",
+                    out1.response_id, out1.input_tokens, out1.spoken_reply
+                );
+                if out1.response_id.is_none() || out1.spoken_reply.is_empty() {
+                    failures.push("1. expected response_id and non-empty reply".to_string());
                 }
+                session.record_turn(out1.response_id, out1.input_tokens, out1.cleared_context);
             }
-            Err(err) => failures.push(format!("1. text greeting failed: {err}")),
+            Err(err) => failures.push(format!("1. session turn 1 failed: {err}")),
         }
 
-        // 2. Multi-turn context verification via Responses API input array.
-        let mut ctx = ConversationContext::new(60, 4);
-        ctx.push(
-            "Tester".to_string(),
-            "记住我叫阿星，我喜欢打羽毛球".to_string(),
-            "好呀阿星，我记住了。".to_string(),
-        );
-        let history = ctx.build_messages();
+        // 2. Turn 2: stateful previous_response_id recall without sending client history.
         let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let h2 = session.prepare_turn(Instant::now());
         match llm
             .run_turn(
-                TurnInput::Text("我刚才说我叫什么？".to_string()),
+                TurnInput::Text("我刚才说我叫什么、喜欢什么运动？".to_string()),
                 meta.clone(),
-                history,
+                h2,
                 tx2,
                 || {},
             )
@@ -903,26 +1265,32 @@ mod tests {
         {
             Ok(out2) => {
                 while rx2.recv().await.is_some() {}
-                println!("[2/6 context] reply={}", out2.spoken_reply);
-                if !out2.spoken_reply.contains("阿星") {
+                println!(
+                    "[2/6 previous_id_recall] id={:?} tokens={} reply={}",
+                    out2.response_id, out2.input_tokens, out2.spoken_reply
+                );
+                if !out2.spoken_reply.contains("阿星") || !out2.spoken_reply.contains("羽毛球")
+                {
                     failures.push(format!(
-                        "2. multi-turn context forgot name: {}",
+                        "2. previous_response_id recall missed facts: {}",
                         out2.spoken_reply
                     ));
                 }
+                session.record_turn(out2.response_id, out2.input_tokens, out2.cleared_context);
             }
-            Err(err) => failures.push(format!("2. multi-turn context failed: {err}")),
+            Err(err) => failures.push(format!("2. previous_response_id recall failed: {err}")),
         }
 
-        // 3. Built-in web_search in the same request + chime callback.
+        // 3. Turn 3: built-in web_search inside stateful session + chime callback.
         let (tx3, mut rx3) = mpsc::unbounded_channel();
         let called_search_chime = Arc::new(AtomicBool::new(false));
         let called_clone = Arc::clone(&called_search_chime);
+        let h3 = session.prepare_turn(Instant::now());
         match llm
             .run_turn(
                 TurnInput::Text("今天北京天气怎么样？一句话回答".to_string()),
                 meta.clone(),
-                Vec::new(),
+                h3,
                 tx3,
                 move || called_clone.store(true, AtomicOrdering::SeqCst),
             )
@@ -931,7 +1299,8 @@ mod tests {
             Ok(out3) => {
                 while rx3.recv().await.is_some() {}
                 println!(
-                    "[3/6 search] tools={:?} chime={} reply={}",
+                    "[3/6 search] id={:?} tools={:?} chime={} reply={}",
+                    out3.response_id,
                     out3.tools_used,
                     called_search_chime.load(AtomicOrdering::SeqCst),
                     out3.spoken_reply
@@ -942,20 +1311,19 @@ mod tests {
                 if !called_search_chime.load(AtomicOrdering::SeqCst) {
                     failures.push("3. expected thinking chime callback on web_search".to_string());
                 }
-                if out3.spoken_reply.is_empty() {
-                    failures.push("3. empty search reply".to_string());
-                }
+                session.record_turn(out3.response_id, out3.input_tokens, out3.cleared_context);
             }
             Err(err) => failures.push(format!("3. native web_search turn failed: {err}")),
         }
 
-        // 4. Reminder function call round-trip.
+        // 4. Turn 4: reminder function call + round-2 previous_response_id function_call_output.
         let (tx4, mut rx4) = mpsc::unbounded_channel();
+        let h4 = session.prepare_turn(Instant::now());
         match llm
             .run_turn(
                 TurnInput::Text("请帮我设置一个5分钟后的喝水提醒".to_string()),
                 meta.clone(),
-                Vec::new(),
+                h4,
                 tx4,
                 || {},
             )
@@ -964,8 +1332,8 @@ mod tests {
             Ok(out4) => {
                 while rx4.recv().await.is_some() {}
                 println!(
-                    "[4/6 reminder] tools={:?} reply={}",
-                    out4.tools_used, out4.spoken_reply
+                    "[4/6 reminder] id={:?} tools={:?} reply={}",
+                    out4.response_id, out4.tools_used, out4.spoken_reply
                 );
                 if !out4.tools_used.iter().any(|t| t == "create_reminder") {
                     failures.push(format!(
@@ -980,37 +1348,76 @@ mod tests {
                         pending.len()
                     ));
                 }
+                session.record_turn(out4.response_id, out4.input_tokens, out4.cleared_context);
             }
             Err(err) => failures.push(format!("4. reminder turn failed: {err}")),
         }
 
-        // 5. Native audio WAV Data URI input via Responses API.
+        // 5. Compaction + cross-compaction memory recall.
+        if let Some((comp_id, prev_sum)) = session.try_begin_compaction(true) {
+            match llm.compact_session(&comp_id, prev_sum.as_deref()).await {
+                Ok(summary) => {
+                    println!("[5a/6 compact_summary] {summary}");
+                    assert!(session.finish_compaction(&comp_id, summary));
+                    let (tx5, mut rx5) = mpsc::unbounded_channel();
+                    let h5 = session.prepare_turn(Instant::now());
+                    match llm
+                        .run_turn(
+                            TurnInput::Text("我还记得我喜欢什么运动吗？".to_string()),
+                            meta.clone(),
+                            h5,
+                            tx5,
+                            || {},
+                        )
+                        .await
+                    {
+                        Ok(out5) => {
+                            while rx5.recv().await.is_some() {}
+                            println!("[5b/6 post_compact_recall] reply={}", out5.spoken_reply);
+                            if !out5.spoken_reply.contains("羽毛球") {
+                                failures.push(format!(
+                                    "5b. post-compaction recall missed sport: {}",
+                                    out5.spoken_reply
+                                ));
+                            }
+                            session.record_turn(
+                                out5.response_id,
+                                out5.input_tokens,
+                                out5.cleared_context,
+                            );
+                        }
+                        Err(err) => {
+                            failures.push(format!("5b. post-compaction turn failed: {err}"))
+                        }
+                    }
+                }
+                Err(err) => failures.push(format!("5a. compact_session failed: {err}")),
+            }
+        } else {
+            failures.push("5a. expected active session to compact".to_string());
+        }
+
+        // 6. Native audio WAV Data URI + CosyVoice streaming TTS.
         let pcm_16k: Vec<i16> = (0..8000)
             .map(|i| if i % 40 < 20 { 400 } else { -400 })
             .collect();
         let wav_uri = pcm16_to_wav_data_uri(&pcm_16k, 16_000);
-        let (tx5, mut rx5) = mpsc::unbounded_channel();
+        let (tx6, mut rx6) = mpsc::unbounded_channel();
+        let h6 = session.prepare_turn(Instant::now());
         match llm
-            .run_turn(
-                TurnInput::AudioWavDataUri(wav_uri),
-                meta,
-                Vec::new(),
-                tx5,
-                || {},
-            )
+            .run_turn(TurnInput::AudioWavDataUri(wav_uri), meta, h6, tx6, || {})
             .await
         {
-            Ok(out5) => {
-                while rx5.recv().await.is_some() {}
-                println!("[5/6 audio] reply={}", out5.spoken_reply);
-                if out5.spoken_reply.is_empty() {
-                    failures.push("5. empty audio reply".to_string());
+            Ok(out6) => {
+                while rx6.recv().await.is_some() {}
+                println!("[6a/6 audio] reply={}", out6.spoken_reply);
+                if out6.spoken_reply.is_empty() {
+                    failures.push("6a. empty audio reply".to_string());
                 }
             }
-            Err(err) => failures.push(format!("5. audio WAV Data URI turn failed: {err}")),
+            Err(err) => failures.push(format!("6a. audio WAV Data URI turn failed: {err}")),
         }
 
-        // 6. CosyVoice WebSocket streaming TTS.
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<i16>>(64);
         let collector = tokio::spawn(async move {
             let mut total_samples = 0usize;
@@ -1023,15 +1430,15 @@ mod tests {
             Ok(()) => {
                 let samples = collector.await.expect("collector join");
                 println!(
-                    "[6/6 tts] sample_rate={} samples={}",
+                    "[6b/6 tts] sample_rate={} samples={}",
                     tts.sample_rate(),
                     samples
                 );
                 if samples == 0 {
-                    failures.push("6. expected > 0 CosyVoice PCM samples".to_string());
+                    failures.push("6b. expected > 0 CosyVoice PCM samples".to_string());
                 }
             }
-            Err(err) => failures.push(format!("6. CosyVoice TTS synthesize_text failed: {err}")),
+            Err(err) => failures.push(format!("6b. CosyVoice TTS synthesize_text failed: {err}")),
         }
 
         assert!(

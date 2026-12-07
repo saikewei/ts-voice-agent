@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::llm::ContextSnapshot;
 use crate::reminder::{beijing_now, parse_due_time_cst};
 use crate::state::{
     AppState, ConnectionSnapshot, ControlCommand, SwitchesPatch, SwitchesSnapshot, TurnRecord,
@@ -36,6 +37,8 @@ pub fn build_router(app: AppState, token: Option<String>) -> Router {
         .route("/stop", post(post_stop))
         .route("/speak", post(post_speak))
         .route("/ask", post(post_ask))
+        .route("/context/clear", post(post_context_clear))
+        .route("/context/compact", post(post_context_compact))
         .route("/reminders", get(list_reminders).post(create_reminder))
         .route("/reminders/{id}", delete(delete_reminder))
         .route("/keywords", get(get_keywords).put(put_keywords))
@@ -122,6 +125,7 @@ struct StatusResponse {
     tts_model: String,
     tts_voice: String,
     switches: SwitchesSnapshot,
+    context: ContextSnapshot,
     recent_turns: Vec<TurnRecord>,
 }
 
@@ -139,6 +143,7 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
         tts_model: app.tts_model.clone(),
         tts_voice: app.tts_voice.clone(),
         switches: app.switches.snapshot(),
+        context: app.context_snapshot(),
         recent_turns: app.recent_turns(),
     })
 }
@@ -215,6 +220,43 @@ async fn post_ask(State(state): State<WebState>, Json(req): Json<AskRequest>) ->
         .app
         .control_tx
         .send(ControlCommand::AskText { speaker, text })
+        .await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn post_context_clear(State(state): State<WebState>) -> impl IntoResponse {
+    let snap = {
+        let mut ctx = state.app.context.lock().expect("context lock poisoned");
+        ctx.clear();
+        ctx.snapshot()
+    };
+    let _ = state.app.control_tx.try_send(ControlCommand::ClearContext);
+    tracing::info!("cleared conversation context via web console");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "context": snap })),
+    )
+        .into_response()
+}
+
+async fn post_context_compact(State(state): State<WebState>) -> impl IntoResponse {
+    let snap = state.app.context_snapshot();
+    if snap.compacting {
+        return api_error(StatusCode::CONFLICT, "compaction already in progress");
+    }
+    if !snap.active || snap.turn_count == 0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "no active session turns to compact",
+        );
+    }
+    if let Err(err) = state
+        .app
+        .control_tx
+        .send(ControlCommand::CompactContext)
         .await
     {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
@@ -521,6 +563,7 @@ mod tests {
 
         // Save keywords -> 200
         let kw_resp = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::PUT)
@@ -536,6 +579,20 @@ mod tests {
             .unwrap();
         assert_eq!(kw_resp.status(), StatusCode::OK);
         assert!(kw_path.exists());
+
+        // Clear context -> 200
+        let clear_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/context/clear")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
 
         let _ = fs::remove_dir_all(kw_path.parent().unwrap());
     }

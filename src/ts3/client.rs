@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -22,7 +22,7 @@ use crate::audio::wav::pcm16_to_wav_data_uri;
 use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 use crate::health;
-use crate::llm::{ConversationContext, LlmClient, TurnInput, TurnMetadata};
+use crate::llm::{LlmClient, TurnInput, TurnMetadata};
 use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
 use crate::state::{AgentActivity, AppState, ControlCommand, RuntimeSwitches};
 use crate::ts3::identity as ts_identity;
@@ -38,7 +38,6 @@ const DISCONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 struct AiRuntime {
     llm: Option<Arc<LlmClient>>,
     tts: Option<Arc<dyn TtsProvider>>,
-    context: Arc<Mutex<ConversationContext>>,
     thinking_chime: PreEncodedOpus,
     wake_chime: PreEncodedOpus,
     state: AppState,
@@ -90,10 +89,6 @@ pub async fn run(cfg: Config) -> Result<()> {
     let ai = Arc::new(AiRuntime {
         llm,
         tts,
-        context: Arc::new(Mutex::new(ConversationContext::new(
-            cfg.context_window_secs,
-            cfg.context_max_turns,
-        ))),
         thinking_chime,
         wake_chime,
         state: app_state.clone(),
@@ -363,6 +358,17 @@ async fn run_session(
                         TurnInput::Text(text),
                     ));
                 }
+                ControlCommand::ClearContext => {
+                    ai.state
+                        .context
+                        .lock()
+                        .expect("context lock poisoned")
+                        .clear();
+                    tracing::info!("cleared conversation session context");
+                }
+                ControlCommand::CompactContext => {
+                    maybe_spawn_compaction(ai, true);
+                }
             },
             Action::Control(None) => {}
             Action::Tick => {
@@ -627,11 +633,12 @@ fn spawn_ai_turn_task(
 
         ai.state.set_activity(AgentActivity::Thinking);
 
-        let history = ai
+        let session = ai
+            .state
             .context
             .lock()
             .expect("context lock poisoned")
-            .build_messages();
+            .prepare_turn(Instant::now());
         let meta = TurnMetadata {
             speaker: speaker.clone(),
             channel_members,
@@ -650,7 +657,7 @@ fn spawn_ai_turn_task(
         let pb_tool = Arc::clone(&playback);
         let thinking_frames = Arc::clone(&ai.thinking_chime.frames);
 
-        let llm_fut = llm.run_turn(input, meta, history, sentence_tx, move || {
+        let llm_fut = llm.run_turn(input, meta, session, sentence_tx, move || {
             if !tts_started_tool.load(Ordering::SeqCst) {
                 pb_tool.play_chime(&thinking_frames, "thinking_chime");
             }
@@ -695,15 +702,23 @@ fn spawn_ai_turn_task(
                 tracing::info!(
                     speaker = %speaker,
                     tools = ?outcome.tools_used,
+                    response_id = ?outcome.response_id,
+                    input_tokens = outcome.input_tokens,
+                    cleared = outcome.cleared_context,
                     reply = %outcome.spoken_reply,
                     "completed AI turn"
                 );
-                if !outcome.spoken_reply.is_empty() {
-                    ai.context.lock().expect("context lock poisoned").push(
-                        speaker.clone(),
-                        outcome.user_memo.clone(),
-                        outcome.spoken_reply.clone(),
+                ai.state
+                    .context
+                    .lock()
+                    .expect("context lock poisoned")
+                    .record_turn(
+                        outcome.response_id.clone(),
+                        outcome.input_tokens,
+                        outcome.cleared_context,
                     );
+                if !outcome.cleared_context {
+                    maybe_spawn_compaction(&ai, false);
                 }
                 let err_str = tts_res.err().map(|e| e.to_string());
                 if let Some(ref e) = err_str {
@@ -733,6 +748,53 @@ fn spawn_ai_turn_task(
 
         ai.state.set_activity(AgentActivity::Idle);
     })
+}
+
+fn maybe_spawn_compaction(ai: &Arc<AiRuntime>, force: bool) {
+    let Some(llm) = ai.llm.as_ref().map(Arc::clone) else {
+        return;
+    };
+    let Some((resp_id, existing_summary)) = ai
+        .state
+        .context
+        .lock()
+        .expect("context lock poisoned")
+        .try_begin_compaction(force)
+    else {
+        return;
+    };
+
+    let state = ai.state.clone();
+    tokio::spawn(async move {
+        tracing::info!(response_id = %resp_id, force, "starting background session compaction");
+        match llm
+            .compact_session(&resp_id, existing_summary.as_deref())
+            .await
+        {
+            Ok(summary) => {
+                let chars = summary.chars().count();
+                let committed = state
+                    .context
+                    .lock()
+                    .expect("context lock poisoned")
+                    .finish_compaction(&resp_id, summary);
+                tracing::info!(
+                    response_id = %resp_id,
+                    summary_chars = chars,
+                    committed,
+                    "completed background session compaction"
+                );
+            }
+            Err(err) => {
+                state
+                    .context
+                    .lock()
+                    .expect("context lock poisoned")
+                    .abort_compaction();
+                tracing::warn!(error = %err, response_id = %resp_id, "background session compaction failed");
+            }
+        }
+    });
 }
 
 fn spawn_speak_task(

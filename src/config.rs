@@ -37,8 +37,9 @@ const DEFAULT_DASHSCOPE_RESPONSES_URL: &str =
     "https://dashscope.aliyuncs.com/compatible-mode/v1/responses";
 const DEFAULT_DASHSCOPE_CHAT_MODEL: &str = "qwen3.8-omni-flash";
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 45;
-const DEFAULT_CONTEXT_WINDOW_SECS: u64 = 60;
-const DEFAULT_CONTEXT_MAX_TURNS: usize = 6;
+const DEFAULT_CONTEXT_WINDOW_SECS: u64 = 900;
+const DEFAULT_CONTEXT_MAX_TURNS: usize = 20;
+const DEFAULT_CONTEXT_MAX_TOKENS: u64 = 16_000;
 
 const DEFAULT_TTS_WS_URL: &str = "wss://dashscope.aliyuncs.com/api-ws/v1/inference";
 const DEFAULT_TTS_MODEL: &str = "cosyvoice-v2";
@@ -100,6 +101,7 @@ pub struct Config {
     pub llm_timeout_secs: u64,
     pub context_window_secs: u64,
     pub context_max_turns: usize,
+    pub context_max_tokens: u64,
     pub tts_ws_url: String,
     pub tts_model: String,
     pub tts_voice: String,
@@ -172,6 +174,7 @@ impl fmt::Debug for Config {
             .field("llm_timeout_secs", &self.llm_timeout_secs)
             .field("context_window_secs", &self.context_window_secs)
             .field("context_max_turns", &self.context_max_turns)
+            .field("context_max_tokens", &self.context_max_tokens)
             .field("tts_ws_url", &self.tts_ws_url)
             .field("tts_model", &self.tts_model)
             .field("tts_voice", &self.tts_voice)
@@ -240,6 +243,7 @@ struct FileConfig {
     llm_timeout_secs: Option<u64>,
     context_window_secs: Option<u64>,
     context_max_turns: Option<usize>,
+    context_max_tokens: Option<u64>,
     tts_ws_url: Option<String>,
     tts_model: Option<String>,
     tts_voice: Option<String>,
@@ -436,6 +440,9 @@ impl Config {
             context_max_turns: parse_env(env, "TS_CONTEXT_MAX_TURNS")?
                 .or(file.context_max_turns)
                 .unwrap_or(DEFAULT_CONTEXT_MAX_TURNS),
+            context_max_tokens: parse_env(env, "TS_CONTEXT_MAX_TOKENS")?
+                .or(file.context_max_tokens)
+                .unwrap_or(DEFAULT_CONTEXT_MAX_TOKENS),
             tts_ws_url: non_empty_env(env, "DASHSCOPE_TTS_WS_URL")
                 .or(file.tts_ws_url)
                 .unwrap_or_else(|| DEFAULT_TTS_WS_URL.to_string()),
