@@ -51,7 +51,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libopus-dev cmake
+          sudo apt-get install -y --no-install-recommends pkg-config libopus-dev cmake bzip2
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -60,6 +60,21 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Install prebuilt sherpa-onnx shared libraries
+        run: |
+          set -eu
+          SHERPA_ONNX_VERSION=2.0.3
+          mkdir -p /tmp/sherpa-onnx
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/sherpa-onnx-v${SHERPA_ONNX_VERSION}-linux-x64-shared-lib.tar.bz2" \
+            -o /tmp/sherpa-onnx.tar.bz2
+          tar -xjf /tmp/sherpa-onnx.tar.bz2 --strip-components=1 -C /tmp/sherpa-onnx
+          rm -f /tmp/sherpa-onnx.tar.bz2
+          test -e /tmp/sherpa-onnx/lib/libsherpa-onnx-c-api.so
+          test -e /tmp/sherpa-onnx/lib/libonnxruntime.so
+          echo "SHERPA_ONNX_LIB_DIR=/tmp/sherpa-onnx/lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/tmp/sherpa-onnx/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Format, lint, and unit tests
         run: |
