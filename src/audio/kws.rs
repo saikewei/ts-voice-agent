@@ -10,7 +10,7 @@ use sherpa_onnx::{
 use super::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 
-const DEFAULT_KEYWORDS_CONTENT: &str = "n ǐ h ǎo x iǎo x īng @你好小星\n";
+const DEFAULT_KEYWORDS_CONTENT: &str = "x iǎo ài t óng x ué @小爱同学\n";
 const SILERO_WINDOW_SIZE: i32 = 512;
 
 /// Resolved ONNX model and token paths inside a sherpa-onnx KWS model directory.
@@ -357,7 +357,7 @@ mod tests {
 
         ensure_default_keywords_file(&path).unwrap();
         let initial = fs::read_to_string(&path).unwrap();
-        assert!(initial.contains("@你好小星"));
+        assert!(initial.contains("@小爱同学"));
 
         fs::write(&path, "custom @自定义\n").unwrap();
         ensure_default_keywords_file(&path).unwrap();
