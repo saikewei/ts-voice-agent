@@ -396,8 +396,32 @@ fn validate_keywords_content(content: &str, tokens_path: &Path) -> Result<usize>
             bail!("line {} has no pinyin tokens before '@'", idx + 1);
         }
 
-        if let Some(vocab) = &vocab {
-            for tok in tokens_part.split_whitespace() {
+        let mut phoneme_count = 0usize;
+        for tok in tokens_part.split_whitespace() {
+            if let Some(raw_score) = tok.strip_prefix(':') {
+                let score: f32 = raw_score.parse().map_err(|_| {
+                    anyhow::anyhow!("line {} has invalid score modifier '{tok}'", idx + 1)
+                })?;
+                if !score.is_finite() {
+                    bail!("line {} has non-finite score modifier '{tok}'", idx + 1);
+                }
+                continue;
+            }
+            if let Some(raw_thresh) = tok.strip_prefix('#') {
+                let thresh: f32 = raw_thresh.parse().map_err(|_| {
+                    anyhow::anyhow!("line {} has invalid threshold modifier '{tok}'", idx + 1)
+                })?;
+                if !thresh.is_finite() || !(thresh > 0.0 && thresh <= 1.0) {
+                    bail!(
+                        "line {} threshold modifier '{tok}' must be in (0.0, 1.0]",
+                        idx + 1
+                    );
+                }
+                continue;
+            }
+
+            phoneme_count += 1;
+            if let Some(vocab) = &vocab {
                 if !vocab.contains(tok) {
                     bail!(
                         "line {} contains unknown token '{}' not found in tokens.txt",
@@ -406,6 +430,10 @@ fn validate_keywords_content(content: &str, tokens_path: &Path) -> Result<usize>
                     );
                 }
             }
+        }
+
+        if phoneme_count == 0 {
+            bail!("line {} has no pinyin tokens before '@'", idx + 1);
         }
     }
 
@@ -595,5 +623,27 @@ mod tests {
         assert_eq!(clear_resp.status(), StatusCode::OK);
 
         let _ = fs::remove_dir_all(kw_path.parent().unwrap());
+    }
+
+    #[test]
+    fn validates_keywords_with_score_and_threshold_modifiers() {
+        let dir = std::env::temp_dir().join(format!("ts_voice_kw_validate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tokens_path = dir.join("tokens.txt");
+        fs::write(&tokens_path, "x 1\niǎo 2\nài 3\nt 4\nóng 5\nué 6\n").unwrap();
+
+        let count =
+            validate_keywords_content("x iǎo ài t óng x ué :2.2 #0.15 @小爱同学\n", &tokens_path)
+                .unwrap();
+        assert_eq!(count, 1);
+
+        assert!(validate_keywords_content("x iǎo ài :abc @小爱\n", &tokens_path,).is_err());
+        assert!(validate_keywords_content("x iǎo ài #1.5 @小爱\n", &tokens_path,).is_err());
+        assert!(validate_keywords_content("x iǎo ài #0.0 @小爱\n", &tokens_path,).is_err());
+        assert!(validate_keywords_content("invalidtok :2.0 @坏词\n", &tokens_path,).is_err());
+        assert!(validate_keywords_content(":2.0 #0.15 @空词\n", &tokens_path,).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

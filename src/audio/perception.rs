@@ -11,7 +11,7 @@ use tsclientlib::ClientId;
 use tsproto_packets::packets::CodecType;
 
 use super::codec::OpusDecoder16k;
-use super::kws::{KwsEngine, VadEngine};
+use super::kws::{KwsEngine, VadEngine, KWS_TAIL_PADDING_SAMPLES};
 use super::{DECODE_SAMPLE_RATE, FRAME_SAMPLES_16K};
 use crate::config::Config;
 use crate::state::RuntimeSwitches;
@@ -20,6 +20,7 @@ const MAX_PLC_FRAMES: usize = 2;
 const LATE_PACKET_WINDOW: u16 = 50;
 const DTX_SILENCE_CHUNK_SAMPLES: usize = 1_600; // 100ms at 16kHz
 const HOT_RELOAD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const KWS_IDLE_FLUSH_DELAY: Duration = Duration::from_millis(180);
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -161,6 +162,7 @@ impl WorkerConfig {
 struct SpeakerSlot {
     decoder: OpusDecoder16k,
     kws_stream: Option<OnlineStream>,
+    kws_needs_tail_flush: bool,
     last_seq_id: Option<u16>,
     last_packet_at: Instant,
 }
@@ -190,6 +192,7 @@ struct WorkerState {
     last_reload_check: Instant,
     pcm_f32_scratch: Vec<f32>,
     silence_chunk: Vec<f32>,
+    kws_tail_padding: Vec<f32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,6 +218,7 @@ fn run_worker(
         last_reload_check: Instant::now(),
         pcm_f32_scratch: Vec::with_capacity(1920),
         silence_chunk: vec![0.0_f32; DTX_SILENCE_CHUNK_SAMPLES],
+        kws_tail_padding: vec![0.0_f32; KWS_TAIL_PADDING_SAMPLES],
     };
 
     loop {
@@ -276,13 +280,33 @@ impl WorkerState {
 
         // TS3 signals end-of-stream with an empty or 1-byte packet.
         if payload.len() <= 1 {
+            let mut finished_kws_stream = None;
             if let Some(slot) = self.slots.get_mut(&client_id) {
                 slot.last_seq_id = None;
                 slot.last_packet_at = now;
+                if self.recording.is_none()
+                    && self.switches.wake_kws_enabled.load(Ordering::Relaxed)
+                    && slot.kws_needs_tail_flush
+                {
+                    slot.kws_needs_tail_flush = false;
+                    finished_kws_stream = slot.kws_stream.take();
+                }
             }
             if let Some(rec) = self.recording.as_mut() {
                 if rec.client_id == client_id && rec.trigger == WakeTrigger::Whisper && is_whisper {
                     rec.eos_received_at.get_or_insert(now);
+                }
+            } else if let (Some(kws), Some(stream)) =
+                (self.kws.as_ref(), finished_kws_stream.as_ref())
+            {
+                if let Some(keyword) = kws.flush_eos(stream, &self.kws_tail_padding) {
+                    self.start_recording(
+                        client_id,
+                        WakeTrigger::Keyword,
+                        Some(keyword),
+                        now,
+                        out_tx,
+                    );
                 }
             }
             return;
@@ -300,6 +324,7 @@ impl WorkerState {
             entry.insert(SpeakerSlot {
                 decoder,
                 kws_stream,
+                kws_needs_tail_flush: false,
                 last_seq_id: None,
                 last_packet_at: now,
             });
@@ -391,9 +416,15 @@ impl WorkerState {
                 if slot.kws_stream.is_none() {
                     slot.kws_stream = Some(kws.create_stream());
                 }
-                slot.kws_stream
+                slot.kws_needs_tail_flush = true;
+                let detected = slot
+                    .kws_stream
                     .as_ref()
-                    .and_then(|stream| kws.process_pcm(stream, &self.pcm_f32_scratch))
+                    .and_then(|stream| kws.process_pcm(stream, &self.pcm_f32_scratch));
+                if detected.is_some() {
+                    slot.kws_needs_tail_flush = false;
+                }
+                detected
             } else {
                 None
             }
@@ -513,6 +544,37 @@ impl WorkerState {
                     client_id: cancelled.client_id,
                     reason: "no_speech_timeout",
                 });
+            }
+        }
+
+        // Flush Zipformer's right lookahead on brief speech pauses (DTX/push-to-talk gaps without EOS).
+        if self.recording.is_none() && self.switches.wake_kws_enabled.load(Ordering::Relaxed) {
+            let flush_cids: Vec<ClientId> = self
+                .slots
+                .iter()
+                .filter(|(_, slot)| {
+                    slot.kws_needs_tail_flush
+                        && now.saturating_duration_since(slot.last_packet_at)
+                            >= KWS_IDLE_FLUSH_DELAY
+                })
+                .map(|(&cid, _)| cid)
+                .collect();
+
+            for cid in flush_cids {
+                let detected = if let (Some(kws), Some(slot)) =
+                    (self.kws.as_ref(), self.slots.get_mut(&cid))
+                {
+                    slot.kws_needs_tail_flush = false;
+                    slot.kws_stream
+                        .as_ref()
+                        .and_then(|stream| kws.pad_silence(stream, &self.kws_tail_padding))
+                } else {
+                    None
+                };
+                if let Some(keyword) = detected {
+                    self.start_recording(cid, WakeTrigger::Keyword, Some(keyword), now, out_tx);
+                    break;
+                }
             }
         }
 

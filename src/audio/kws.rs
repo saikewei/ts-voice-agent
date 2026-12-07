@@ -12,6 +12,8 @@ use crate::config::Config;
 
 const DEFAULT_KEYWORDS_CONTENT: &str = "x iǎo ài t óng x ué @小爱同学\n";
 const SILERO_WINDOW_SIZE: i32 = 512;
+/// 600ms of 16kHz silence used to flush Zipformer's right lookahead context on pause/EOS.
+pub const KWS_TAIL_PADDING_SAMPLES: usize = 9_600;
 
 /// Resolved ONNX model and token paths inside a sherpa-onnx KWS model directory.
 #[derive(Debug, Clone)]
@@ -151,6 +153,31 @@ impl KwsEngine {
     /// Feed 16kHz normalized `f32` samples and return the detected keyword if triggered.
     pub fn process_pcm(&self, stream: &OnlineStream, pcm_f32: &[f32]) -> Option<String> {
         stream.accept_waveform(DECODE_SAMPLE_RATE as i32, pcm_f32);
+        while self.spotter.is_ready(stream) {
+            self.spotter.decode(stream);
+            if let Some(res) = self.spotter.get_result(stream) {
+                let kw = res.keyword.trim();
+                if !kw.is_empty() {
+                    let detected = kw.to_string();
+                    self.spotter.reset(stream);
+                    return Some(detected);
+                }
+            }
+        }
+        None
+    }
+
+    /// Feed silence chunks to advance Zipformer's lookahead without closing the stream.
+    pub fn pad_silence(&self, stream: &OnlineStream, silence: &[f32]) -> Option<String> {
+        self.process_pcm(stream, silence)
+    }
+
+    /// Append tail-padding silence, mark input finished, and drain remaining KWS hypotheses.
+    pub fn flush_eos(&self, stream: &OnlineStream, tail_padding: &[f32]) -> Option<String> {
+        if !tail_padding.is_empty() {
+            stream.accept_waveform(DECODE_SAMPLE_RATE as i32, tail_padding);
+        }
+        stream.input_finished();
         while self.spotter.is_ready(stream) {
             self.spotter.decode(stream);
             if let Some(res) = self.spotter.get_result(stream) {
@@ -394,6 +421,48 @@ mod tests {
         let vad = VadEngine::load(&cfg).unwrap();
         vad.accept_waveform(&silence);
         assert!(!vad.detected());
+
+        let test_kw_path = kws_dir.join("test_wavs/test_keywords.txt");
+        if test_kw_path.is_file() {
+            let mut kw_cfg = Config::for_tests();
+            kw_cfg.kws_keywords_path = test_kw_path;
+            kw_cfg.models_dir = PathBuf::from("models");
+            kw_cfg.kws_model_dir = None;
+            kw_cfg.kws_prefer_int8 = true;
+            kw_cfg.kws_score = 2.0;
+            kw_cfg.kws_threshold = 0.15;
+
+            let kw_engine = KwsEngine::load(&kw_cfg).unwrap();
+            let tail = vec![0.0_f32; KWS_TAIL_PADDING_SAMPLES];
+
+            for (wav_rel, expected_kw) in [
+                ("test_wavs/3.wav", "文森特卡索"),
+                ("test_wavs/4.wav", "蒋友伯"),
+            ] {
+                let wav_path = kws_dir.join(wav_rel);
+                if !wav_path.is_file() {
+                    continue;
+                }
+                let wave = sherpa_onnx::Wave::read(wav_path.to_str().unwrap()).unwrap();
+                assert_eq!(wave.sample_rate(), 16_000);
+                let kw_stream = kw_engine.create_stream();
+                let mut detected = None;
+                for chunk in wave.samples().chunks(320) {
+                    if let Some(kw) = kw_engine.process_pcm(&kw_stream, chunk) {
+                        detected = Some(kw);
+                        break;
+                    }
+                }
+                if detected.is_none() {
+                    detected = kw_engine.flush_eos(&kw_stream, &tail);
+                }
+                assert_eq!(detected.as_deref(), Some(expected_kw));
+            }
+
+            let silent_stream = kw_engine.create_stream();
+            kw_engine.process_pcm(&silent_stream, &silence);
+            assert!(kw_engine.flush_eos(&silent_stream, &tail).is_none());
+        }
 
         let _ = fs::remove_dir_all(kw_tmp.parent().unwrap());
     }
