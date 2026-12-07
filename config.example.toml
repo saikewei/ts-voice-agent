@@ -4,7 +4,7 @@
 server_address = "127.0.0.1:9987"
 # channel = "Default Channel"
 # channel_id = 1
-nickname = "小星助手"
+nickname = "小爱同学"
 
 identity_path = "data/identity.key"
 identity_security_level = 8

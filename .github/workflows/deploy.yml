@@ -1,0 +1,188 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ts-voice-agent-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/ts-voice-agent
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ACR_REGISTRY: ${{ secrets.ACR_REGISTRY }}
+      ACR_NAMESPACE: ${{ secrets.ACR_NAMESPACE }}
+      ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+      ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+      GHCR_PREFIX: ghcr.io/${{ github.repository_owner }}
+      DEPLOY_SHA: ${{ github.sha }}
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate release configuration
+        run: |
+          set -eu
+          configured=0
+          for variable in ACR_REGISTRY ACR_NAMESPACE ACR_USERNAME ACR_PASSWORD; do
+            if [ -n "${!variable}" ]; then configured=$((configured + 1)); fi
+          done
+          if [ "$configured" != 0 ] && [ "$configured" != 4 ]; then
+            echo "Configure all four ACR inputs or leave all unset" >&2
+            exit 1
+          fi
+          docker compose --env-file /dev/null config --quiet
+          sh -n scripts/deploy.sh
+          sh -n scripts/fetch-models.sh
+
+      - name: Install native build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libopus-dev cmake
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format, lint, and unit tests
+        run: |
+          set -eu
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: |
+            ${{ env.GHCR_PREFIX }}/ts-voice-agent:latest
+            ${{ env.GHCR_PREFIX }}/ts-voice-agent:${{ github.sha }}
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
+
+      - name: Test packaged runtime image
+        timeout-minutes: 5
+        run: |
+          set -eu
+          docker run --rm --network none --entrypoint sh "$GHCR_PREFIX/ts-voice-agent:$DEPLOY_SHA" -c '
+            set -eu
+            [ "$(id -u)" = "10001" ]
+            test -x /app/ts-voice-agent
+            ldd /app/ts-voice-agent /usr/local/lib/libsherpa-onnx-c-api.so /usr/local/lib/libonnxruntime.so
+            ! ldd /app/ts-voice-agent /usr/local/lib/libsherpa-onnx-c-api.so /usr/local/lib/libonnxruntime.so | grep -q "not found"
+          '
+          docker run --rm --network none --read-only --tmpfs /tmp:size=32m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --memory 256m --cpus 2 \
+            "$GHCR_PREFIX/ts-voice-agent:$DEPLOY_SHA" --smoke-test
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish tested GHCR image
+        timeout-minutes: 20
+        run: |
+          set -eu
+          timeout 600 docker push "$GHCR_PREFIX/ts-voice-agent:$DEPLOY_SHA"
+          timeout 600 docker push "$GHCR_PREFIX/ts-voice-agent:latest"
+
+      - name: Log in to ACR
+        id: acr_login
+        if: env.ACR_REGISTRY != ''
+        continue-on-error: true
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.ACR_REGISTRY }}
+          username: ${{ env.ACR_USERNAME }}
+          password: ${{ env.ACR_PASSWORD }}
+
+      - name: Publish tested ACR image
+        id: acr_publish
+        if: steps.acr_login.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          timeout --kill-after=10s 360 bash -eu <<'ACR_MIRROR'
+          ACR_PREFIX="${ACR_REGISTRY}/${ACR_NAMESPACE}"
+          push_with_retry() {
+            ref="$1"
+            if timeout --foreground --kill-after=5s 120 docker push "$ref"; then
+              return
+            fi
+            echo "ACR image push failed or timed out, retrying once" >&2
+            sleep 5
+            timeout --foreground --kill-after=5s 120 docker push "$ref"
+          }
+          for tag in "$DEPLOY_SHA" latest; do
+            docker tag "$GHCR_PREFIX/ts-voice-agent:$DEPLOY_SHA" "$ACR_PREFIX/ts-voice-agent:$tag"
+            push_with_retry "$ACR_PREFIX/ts-voice-agent:$tag"
+          done
+          ACR_MIRROR
+
+      - name: Report ACR mirror fallback
+        if: env.ACR_REGISTRY != '' && steps.acr_publish.outcome != 'success'
+        run: echo '::warning::ACR mirror unavailable. Deploying the tested image from GHCR.'
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v2
+        with:
+          oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TAILSCALE_OAUTH_SECRET }}
+          tags: tag:github-actions
+
+      - name: Upload frozen deployment configuration
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.NAS_HOST }}
+          username: ${{ secrets.NAS_USER }}
+          key: ${{ secrets.NAS_SSH_KEY }}
+          source: "docker-compose.yml,scripts/deploy.sh"
+          target: "/volume1/docker/ts-voice-agent/tmp/releases/${{ github.sha }}"
+
+      - name: Deploy and verify service
+        uses: appleboy/ssh-action@v1
+        env:
+          DEPLOY_FROM_ACR: ${{ steps.acr_publish.outcome == 'success' }}
+        with:
+          host: ${{ secrets.NAS_HOST }}
+          username: ${{ secrets.NAS_USER }}
+          key: ${{ secrets.NAS_SSH_KEY }}
+          envs: DEPLOY_FROM_ACR,ACR_REGISTRY,ACR_NAMESPACE,ACR_USERNAME,ACR_PASSWORD,GHCR_PREFIX,DEPLOY_SHA
+          command_timeout: 20m
+          script: |
+            set -eu
+            if [ "$DEPLOY_FROM_ACR" = true ]; then
+              printf '%s' "$ACR_PASSWORD" | docker login "$ACR_REGISTRY" -u "$ACR_USERNAME" --password-stdin
+              export IMAGE_REGISTRY="$ACR_REGISTRY/$ACR_NAMESPACE"
+            else
+              echo "Deploying the tested revision from GHCR"
+              export IMAGE_REGISTRY="$GHCR_PREFIX"
+            fi
+            sh "/volume1/docker/ts-voice-agent/tmp/releases/$DEPLOY_SHA/scripts/deploy.sh"

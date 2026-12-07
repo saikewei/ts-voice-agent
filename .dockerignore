@@ -1,0 +1,21 @@
+# Git and CI metadata
+.git/
+.gitignore
+.github/
+
+# Secrets and local runtime configuration
+.env
+.env.*
+!.env.example
+config.toml
+
+# Build artifacts, models, persistent data, and scratch files
+target/
+data/
+models/
+tmp/
+*.key
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

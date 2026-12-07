@@ -1,0 +1,107 @@
+services:
+  ts-voice-agent:
+    # CI supplies an immutable revision tag and the selected registry.
+    image: ${IMAGE_REGISTRY:-ghcr.io/saikewei}/ts-voice-agent:${IMAGE_TAG:-latest}
+    container_name: ts-voice-agent
+    restart: unless-stopped
+    # Bind strictly to host loopback; expose remotely only via tailscale serve if desired.
+    ports:
+      - "127.0.0.1:${TS_WEB_PORT:-8095}:8095"
+    volumes:
+      - /volume1/docker/ts-voice-agent/data:/app/data
+      - /volume1/docker/ts-voice-agent/models:/app/models:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: "2.0"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: Asia/Shanghai
+      OMP_NUM_THREADS: "1"
+      ORT_NUM_THREADS: "1"
+      # TeamSpeak 3 connection
+      TS_SERVER_ADDRESS: ${TS_SERVER_ADDRESS:-}
+      TS_SERVER_PASSWORD: ${TS_SERVER_PASSWORD:-}
+      TS_CHANNEL: ${TS_CHANNEL:-}
+      TS_CHANNEL_ID: ${TS_CHANNEL_ID:-}
+      TS_CHANNEL_PASSWORD: ${TS_CHANNEL_PASSWORD:-}
+      TS_NICKNAME: ${TS_NICKNAME:-小爱同学}
+      # Persistent files and healthcheck inside container mounts
+      TS_IDENTITY_PATH: /app/data/identity.key
+      TS_IDENTITY_SECURITY_LEVEL: ${TS_IDENTITY_SECURITY_LEVEL:-8}
+      TS_HEALTH_FILE: /tmp/ts-voice-agent-healthy
+      TS_HEALTH_MAX_AGE_SECS: ${TS_HEALTH_MAX_AGE_SECS:-30}
+      # Reconnect and audio pool
+      TS_RECONNECT_INITIAL_SECS: ${TS_RECONNECT_INITIAL_SECS:-2}
+      TS_RECONNECT_MAX_SECS: ${TS_RECONNECT_MAX_SECS:-60}
+      TS_DECODER_IDLE_SECS: ${TS_DECODER_IDLE_SECS:-3}
+      # Wake modes, local KWS, and Silero VAD
+      TS_WAKE_KWS_ENABLED: ${TS_WAKE_KWS_ENABLED:-true}
+      TS_WAKE_WHISPER_ENABLED: ${TS_WAKE_WHISPER_ENABLED:-true}
+      TS_MODELS_DIR: /app/models
+      TS_KEYWORDS_PATH: /app/data/keywords.txt
+      TS_KWS_PREFER_INT8: ${TS_KWS_PREFER_INT8:-true}
+      TS_KWS_SCORE: ${TS_KWS_SCORE:-1.5}
+      TS_KWS_THRESHOLD: ${TS_KWS_THRESHOLD:-0.25}
+      TS_VAD_THRESHOLD: ${TS_VAD_THRESHOLD:-0.5}
+      TS_VAD_SILENCE_MS: ${TS_VAD_SILENCE_MS:-1200}
+      TS_VAD_MIN_SPEECH_MS: ${TS_VAD_MIN_SPEECH_MS:-250}
+      TS_MAX_RECORD_SECS: ${TS_MAX_RECORD_SECS:-15}
+      TS_WAKE_NO_SPEECH_TIMEOUT_MS: ${TS_WAKE_NO_SPEECH_TIMEOUT_MS:-4000}
+      TS_WHISPER_EOS_GRACE_MS: ${TS_WHISPER_EOS_GRACE_MS:-350}
+      TS_CHIME_ON_WAKE: ${TS_CHIME_ON_WAKE:-true}
+      TS_CHIME_ON_WHISPER: ${TS_CHIME_ON_WHISPER:-true}
+      # DashScope multimodal LLM & streaming TTS
+      DASHSCOPE_API_KEY: ${DASHSCOPE_API_KEY:-}
+      DASHSCOPE_RESPONSES_URL: ${DASHSCOPE_RESPONSES_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1/responses}
+      DASHSCOPE_CHAT_MODEL: ${DASHSCOPE_CHAT_MODEL:-qwen3.8-omni-flash}
+      TS_LLM_ENABLE_SEARCH: ${TS_LLM_ENABLE_SEARCH:-true}
+      TS_LLM_ENABLE_THINKING: ${TS_LLM_ENABLE_THINKING:-false}
+      TS_LLM_TIMEOUT_SECS: ${TS_LLM_TIMEOUT_SECS:-45}
+      TS_CONTEXT_WINDOW_SECS: ${TS_CONTEXT_WINDOW_SECS:-900}
+      TS_CONTEXT_MAX_TURNS: ${TS_CONTEXT_MAX_TURNS:-20}
+      TS_CONTEXT_MAX_TOKENS: ${TS_CONTEXT_MAX_TOKENS:-16000}
+      DASHSCOPE_TTS_WS_URL: ${DASHSCOPE_TTS_WS_URL:-wss://dashscope.aliyuncs.com/api-ws/v1/inference}
+      DASHSCOPE_TTS_MODEL: ${DASHSCOPE_TTS_MODEL:-cosyvoice-v2}
+      DASHSCOPE_TTS_VOICE: ${DASHSCOPE_TTS_VOICE:-longxiaochun_v2}
+      DASHSCOPE_TTS_SAMPLE_RATE: ${DASHSCOPE_TTS_SAMPLE_RATE:-48000}
+      DASHSCOPE_TTS_VOLUME: ${DASHSCOPE_TTS_VOLUME:-50}
+      DASHSCOPE_TTS_RATE: ${DASHSCOPE_TTS_RATE:-1.0}
+      # Reminder store (shares NAS Redis over postgres-main_default)
+      TS_REMINDER_STORE: ${TS_REMINDER_STORE:-auto}
+      REDIS_HOST: ${REDIS_HOST:-redis_redis-stack-1}
+      REDIS_PORT: ${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_DB: ${REDIS_DB:-3}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-ts_voice_agent}
+      # Embedded Web Console (listen on all interfaces inside container; host binding stays 127.0.0.1)
+      TS_WEB_ENABLED: ${TS_WEB_ENABLED:-true}
+      TS_WEB_LISTEN: "0.0.0.0:8095"
+      TS_WEB_TOKEN: ${TS_WEB_TOKEN:-}
+      # Diagnostics
+      TS_ECHO_MODE: ${TS_ECHO_MODE:-false}
+      TS_LOG_TS_COMMANDS: ${TS_LOG_TS_COMMANDS:-false}
+      RUST_LOG: ${RUST_LOG:-ts_voice_agent=info,tsclientlib=warn,tsproto=warn}
+    healthcheck:
+      test: ["CMD", "/app/ts-voice-agent", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - default
+
+networks:
+  default:
+    name: postgres-main_default
+    external: true
