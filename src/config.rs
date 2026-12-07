@@ -36,6 +36,7 @@ const DEFAULT_ORT_NUM_THREADS: i32 = 1;
 const DEFAULT_DASHSCOPE_CHAT_URL: &str =
     "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
 const DEFAULT_DASHSCOPE_CHAT_MODEL: &str = "qwen3.8-omni-flash";
+const DEFAULT_DASHSCOPE_SEARCH_MODEL: &str = "qwen-flash";
 const DEFAULT_LLM_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_CONTEXT_WINDOW_SECS: u64 = 60;
 const DEFAULT_CONTEXT_MAX_TURNS: usize = 6;
@@ -95,6 +96,7 @@ pub struct Config {
     pub dashscope_api_key: Option<String>,
     pub dashscope_chat_url: String,
     pub dashscope_chat_model: String,
+    pub dashscope_search_model: String,
     pub llm_enable_search: bool,
     pub llm_enable_thinking: bool,
     pub llm_timeout_secs: u64,
@@ -167,6 +169,7 @@ impl fmt::Debug for Config {
             )
             .field("dashscope_chat_url", &self.dashscope_chat_url)
             .field("dashscope_chat_model", &self.dashscope_chat_model)
+            .field("dashscope_search_model", &self.dashscope_search_model)
             .field("llm_enable_search", &self.llm_enable_search)
             .field("llm_enable_thinking", &self.llm_enable_thinking)
             .field("llm_timeout_secs", &self.llm_timeout_secs)
@@ -235,6 +238,7 @@ struct FileConfig {
     dashscope_api_key: Option<String>,
     dashscope_chat_url: Option<String>,
     dashscope_chat_model: Option<String>,
+    dashscope_search_model: Option<String>,
     llm_enable_search: Option<bool>,
     llm_enable_thinking: Option<bool>,
     llm_timeout_secs: Option<u64>,
@@ -421,6 +425,9 @@ impl Config {
             dashscope_chat_model: non_empty_env(env, "DASHSCOPE_CHAT_MODEL")
                 .or(file.dashscope_chat_model)
                 .unwrap_or_else(|| DEFAULT_DASHSCOPE_CHAT_MODEL.to_string()),
+            dashscope_search_model: non_empty_env(env, "DASHSCOPE_SEARCH_MODEL")
+                .or(file.dashscope_search_model)
+                .unwrap_or_else(|| DEFAULT_DASHSCOPE_SEARCH_MODEL.to_string()),
             llm_enable_search: parse_bool_env(env, "TS_LLM_ENABLE_SEARCH")?
                 .or(file.llm_enable_search)
                 .unwrap_or(true),
