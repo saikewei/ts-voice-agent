@@ -19,6 +19,20 @@ const DEFAULT_ECHO_MODE: bool = true;
 const DEFAULT_ECHO_MAX_SECS: u64 = 3;
 const DEFAULT_ECHO_SILENCE_FLUSH_MS: u64 = 700;
 
+const DEFAULT_KWS_MODEL_SUBDIR: &str = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01";
+const DEFAULT_MODELS_DIR: &str = "models";
+const DEFAULT_KEYWORDS_PATH: &str = "data/keywords.txt";
+const DEFAULT_KWS_PREFER_INT8: bool = true;
+const DEFAULT_KWS_SCORE: f32 = 1.5;
+const DEFAULT_KWS_THRESHOLD: f32 = 0.25;
+const DEFAULT_VAD_THRESHOLD: f32 = 0.5;
+const DEFAULT_VAD_SILENCE_MS: u64 = 1_200;
+const DEFAULT_VAD_MIN_SPEECH_MS: u64 = 250;
+const DEFAULT_MAX_RECORD_SECS: u64 = 15;
+const DEFAULT_WAKE_NO_SPEECH_TIMEOUT_MS: u64 = 4_000;
+const DEFAULT_WHISPER_EOS_GRACE_MS: u64 = 350;
+const DEFAULT_ORT_NUM_THREADS: i32 = 1;
+
 /// Runtime configuration loaded from optional TOML file and `TS_*` env vars.
 #[derive(Clone)]
 pub struct Config {
@@ -39,6 +53,24 @@ pub struct Config {
     pub echo_max_secs: u64,
     pub echo_silence_flush_ms: u64,
     pub log_ts_commands: bool,
+    pub wake_kws_enabled: bool,
+    pub wake_whisper_enabled: bool,
+    pub models_dir: PathBuf,
+    pub kws_model_dir: Option<PathBuf>,
+    pub kws_keywords_path: PathBuf,
+    pub kws_prefer_int8: bool,
+    pub kws_score: f32,
+    pub kws_threshold: f32,
+    pub vad_model_path: Option<PathBuf>,
+    pub vad_threshold: f32,
+    pub vad_min_silence_ms: u64,
+    pub vad_min_speech_ms: u64,
+    pub max_record_secs: u64,
+    pub wake_no_speech_timeout_ms: u64,
+    pub whisper_eos_grace_ms: u64,
+    pub chime_on_wake: bool,
+    pub chime_on_whisper: bool,
+    pub ort_num_threads: i32,
 }
 
 impl fmt::Debug for Config {
@@ -67,6 +99,24 @@ impl fmt::Debug for Config {
             .field("echo_max_secs", &self.echo_max_secs)
             .field("echo_silence_flush_ms", &self.echo_silence_flush_ms)
             .field("log_ts_commands", &self.log_ts_commands)
+            .field("wake_kws_enabled", &self.wake_kws_enabled)
+            .field("wake_whisper_enabled", &self.wake_whisper_enabled)
+            .field("models_dir", &self.models_dir)
+            .field("kws_model_dir", &self.resolved_kws_model_dir())
+            .field("kws_keywords_path", &self.kws_keywords_path)
+            .field("kws_prefer_int8", &self.kws_prefer_int8)
+            .field("kws_score", &self.kws_score)
+            .field("kws_threshold", &self.kws_threshold)
+            .field("vad_model_path", &self.resolved_vad_model_path())
+            .field("vad_threshold", &self.vad_threshold)
+            .field("vad_min_silence_ms", &self.vad_min_silence_ms)
+            .field("vad_min_speech_ms", &self.vad_min_speech_ms)
+            .field("max_record_secs", &self.max_record_secs)
+            .field("wake_no_speech_timeout_ms", &self.wake_no_speech_timeout_ms)
+            .field("whisper_eos_grace_ms", &self.whisper_eos_grace_ms)
+            .field("chime_on_wake", &self.chime_on_wake)
+            .field("chime_on_whisper", &self.chime_on_whisper)
+            .field("ort_num_threads", &self.ort_num_threads)
             .finish()
     }
 }
@@ -91,6 +141,24 @@ struct FileConfig {
     echo_max_secs: Option<u64>,
     echo_silence_flush_ms: Option<u64>,
     log_ts_commands: Option<bool>,
+    wake_kws_enabled: Option<bool>,
+    wake_whisper_enabled: Option<bool>,
+    models_dir: Option<PathBuf>,
+    kws_model_dir: Option<PathBuf>,
+    kws_keywords_path: Option<PathBuf>,
+    kws_prefer_int8: Option<bool>,
+    kws_score: Option<f32>,
+    kws_threshold: Option<f32>,
+    vad_model_path: Option<PathBuf>,
+    vad_threshold: Option<f32>,
+    vad_min_silence_ms: Option<u64>,
+    vad_min_speech_ms: Option<u64>,
+    max_record_secs: Option<u64>,
+    wake_no_speech_timeout_ms: Option<u64>,
+    whisper_eos_grace_ms: Option<u64>,
+    chime_on_wake: Option<bool>,
+    chime_on_whisper: Option<bool>,
+    ort_num_threads: Option<i32>,
 }
 
 trait EnvLookup {
@@ -194,6 +262,62 @@ impl Config {
             log_ts_commands: parse_bool_env(env, "TS_LOG_TS_COMMANDS")?
                 .or(file.log_ts_commands)
                 .unwrap_or(false),
+            wake_kws_enabled: parse_bool_env(env, "TS_WAKE_KWS_ENABLED")?
+                .or(file.wake_kws_enabled)
+                .unwrap_or(true),
+            wake_whisper_enabled: parse_bool_env(env, "TS_WAKE_WHISPER_ENABLED")?
+                .or(file.wake_whisper_enabled)
+                .unwrap_or(true),
+            models_dir: non_empty_env(env, "TS_MODELS_DIR")
+                .map(PathBuf::from)
+                .or(file.models_dir)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_MODELS_DIR)),
+            kws_model_dir: non_empty_env(env, "TS_KWS_MODEL_DIR")
+                .map(PathBuf::from)
+                .or(file.kws_model_dir),
+            kws_keywords_path: non_empty_env(env, "TS_KEYWORDS_PATH")
+                .map(PathBuf::from)
+                .or(file.kws_keywords_path)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_KEYWORDS_PATH)),
+            kws_prefer_int8: parse_bool_env(env, "TS_KWS_PREFER_INT8")?
+                .or(file.kws_prefer_int8)
+                .unwrap_or(DEFAULT_KWS_PREFER_INT8),
+            kws_score: parse_env(env, "TS_KWS_SCORE")?
+                .or(file.kws_score)
+                .unwrap_or(DEFAULT_KWS_SCORE),
+            kws_threshold: parse_env(env, "TS_KWS_THRESHOLD")?
+                .or(file.kws_threshold)
+                .unwrap_or(DEFAULT_KWS_THRESHOLD),
+            vad_model_path: non_empty_env(env, "TS_VAD_MODEL_PATH")
+                .map(PathBuf::from)
+                .or(file.vad_model_path),
+            vad_threshold: parse_env(env, "TS_VAD_THRESHOLD")?
+                .or(file.vad_threshold)
+                .unwrap_or(DEFAULT_VAD_THRESHOLD),
+            vad_min_silence_ms: parse_env(env, "TS_VAD_SILENCE_MS")?
+                .or(file.vad_min_silence_ms)
+                .unwrap_or(DEFAULT_VAD_SILENCE_MS),
+            vad_min_speech_ms: parse_env(env, "TS_VAD_MIN_SPEECH_MS")?
+                .or(file.vad_min_speech_ms)
+                .unwrap_or(DEFAULT_VAD_MIN_SPEECH_MS),
+            max_record_secs: parse_env(env, "TS_MAX_RECORD_SECS")?
+                .or(file.max_record_secs)
+                .unwrap_or(DEFAULT_MAX_RECORD_SECS),
+            wake_no_speech_timeout_ms: parse_env(env, "TS_WAKE_NO_SPEECH_TIMEOUT_MS")?
+                .or(file.wake_no_speech_timeout_ms)
+                .unwrap_or(DEFAULT_WAKE_NO_SPEECH_TIMEOUT_MS),
+            whisper_eos_grace_ms: parse_env(env, "TS_WHISPER_EOS_GRACE_MS")?
+                .or(file.whisper_eos_grace_ms)
+                .unwrap_or(DEFAULT_WHISPER_EOS_GRACE_MS),
+            chime_on_wake: parse_bool_env(env, "TS_CHIME_ON_WAKE")?
+                .or(file.chime_on_wake)
+                .unwrap_or(true),
+            chime_on_whisper: parse_bool_env(env, "TS_CHIME_ON_WHISPER")?
+                .or(file.chime_on_whisper)
+                .unwrap_or(true),
+            ort_num_threads: parse_env(env, "ORT_NUM_THREADS")?
+                .or(file.ort_num_threads)
+                .unwrap_or(DEFAULT_ORT_NUM_THREADS),
         };
 
         cfg.validate()?;
@@ -209,6 +333,9 @@ impl Config {
             bail!(
                 "TS_NICKNAME must be 3..=30 characters (TeamSpeak 3 requirement), got {nick_len}"
             );
+        }
+        if !self.wake_kws_enabled && !self.wake_whisper_enabled {
+            bail!("at least one wake mode (TS_WAKE_KWS_ENABLED or TS_WAKE_WHISPER_ENABLED) must be enabled");
         }
         if self.decoder_idle_secs == 0 {
             bail!("TS_DECODER_IDLE_SECS must be >= 1");
@@ -228,15 +355,60 @@ impl Config {
         if self.health_max_age_secs == 0 {
             bail!("TS_HEALTH_MAX_AGE_SECS must be >= 1");
         }
+        if !(0.0..1.0).contains(&self.vad_threshold) {
+            bail!("TS_VAD_THRESHOLD must be in (0.0, 1.0)");
+        }
+        if self.vad_min_silence_ms < 100 {
+            bail!("TS_VAD_SILENCE_MS must be >= 100");
+        }
+        if self.vad_min_speech_ms < 50 {
+            bail!("TS_VAD_MIN_SPEECH_MS must be >= 50");
+        }
+        if self.max_record_secs == 0 {
+            bail!("TS_MAX_RECORD_SECS must be >= 1");
+        }
+        if self.ort_num_threads < 1 {
+            bail!("ORT_NUM_THREADS must be >= 1");
+        }
         Ok(())
+    }
+
+    pub fn resolved_kws_model_dir(&self) -> PathBuf {
+        self.kws_model_dir
+            .clone()
+            .unwrap_or_else(|| self.models_dir.join(DEFAULT_KWS_MODEL_SUBDIR))
+    }
+
+    pub fn resolved_vad_model_path(&self) -> PathBuf {
+        self.vad_model_path
+            .clone()
+            .unwrap_or_else(|| self.models_dir.join("silero_vad.onnx"))
     }
 
     pub fn decoder_idle_timeout(&self) -> Duration {
         Duration::from_secs(self.decoder_idle_secs)
     }
 
-    pub fn echo_silence_flush(&self) -> Duration {
-        Duration::from_millis(self.echo_silence_flush_ms)
+    pub fn wake_no_speech_timeout(&self) -> Duration {
+        Duration::from_millis(self.wake_no_speech_timeout_ms)
+    }
+
+    pub fn whisper_eos_grace(&self) -> Duration {
+        Duration::from_millis(self.whisper_eos_grace_ms)
+    }
+
+    pub fn vad_min_silence_duration(&self) -> Duration {
+        Duration::from_millis(self.vad_min_silence_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        let mut env = HashMap::new();
+        env.insert(
+            "TS_SERVER_ADDRESS".to_string(),
+            "127.0.0.1:9987".to_string(),
+        );
+        Self::from_sources(FileConfig::default(), &env).expect("default test config must be valid")
     }
 }
 
@@ -295,6 +467,7 @@ mod tests {
             server_password = "file-secret-password"
             channel = "Lobby"
             echo_max_secs = 5
+            vad_min_silence_ms = 1400
             "#,
         )
         .unwrap();
@@ -309,12 +482,16 @@ mod tests {
             "chan-secret-password".to_string(),
         );
         env.insert("TS_ECHO_MODE".to_string(), "false".to_string());
+        env.insert("TS_WAKE_KWS_ENABLED".to_string(), "false".to_string());
 
         let cfg = Config::from_sources(file_cfg, &env).unwrap();
         assert_eq!(cfg.server_address, "ts.from-env.local:9987");
         assert_eq!(cfg.channel.as_deref(), Some("Lobby"));
         assert_eq!(cfg.echo_max_secs, 5);
         assert!(!cfg.echo_mode);
+        assert!(!cfg.wake_kws_enabled);
+        assert!(cfg.wake_whisper_enabled);
+        assert_eq!(cfg.vad_min_silence_ms, 1400);
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("file-secret-password"));
@@ -339,5 +516,18 @@ mod tests {
         env.insert("TS_NICKNAME".to_string(), "小星".to_string());
         let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
         assert!(err.to_string().contains("3..=30"));
+    }
+
+    #[test]
+    fn rejects_all_wake_modes_disabled() {
+        let mut env = HashMap::new();
+        env.insert(
+            "TS_SERVER_ADDRESS".to_string(),
+            "ts.example.local:9987".to_string(),
+        );
+        env.insert("TS_WAKE_KWS_ENABLED".to_string(), "false".to_string());
+        env.insert("TS_WAKE_WHISPER_ENABLED".to_string(), "false".to_string());
+        let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
+        assert!(err.to_string().contains("wake mode"));
     }
 }

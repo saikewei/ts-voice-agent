@@ -1,6 +1,8 @@
+pub mod chime;
 pub mod codec;
+pub mod kws;
+pub mod perception;
 pub mod playback;
-pub mod pool;
 
 pub const DECODE_SAMPLE_RATE: usize = 16_000;
 pub const ENCODE_SAMPLE_RATE: usize = 48_000;

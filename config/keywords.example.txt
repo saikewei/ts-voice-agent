@@ -1,0 +1,5 @@
+# Example wake-word file for sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.
+# Copy or customize at data/keywords.txt (hot-reloaded automatically when modified).
+# Format: space-separated pinyin initial/final tokens from tokens.txt, followed by @DisplayLabel
+# Prefer 3-4 syllable wake words to avoid accidental triggers in multi-person channels.
+n ǐ h ǎo x iǎo x īng @你好小星

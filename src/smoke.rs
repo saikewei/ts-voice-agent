@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::audio::codec::{OpusDecoder16k, OpusEncoder48k};
 use crate::audio::{
@@ -60,6 +60,33 @@ pub fn run() -> Result<()> {
         bail!("decoded audio energy was unexpectedly zero");
     }
 
-    tracing::info!(total_energy, "event=smoke_test_passed libopus_roundtrip=ok");
+    // Verify sherpa-onnx and ONNX Runtime shared libraries load and respond without model files.
+    let sherpa_ver = sherpa_onnx::version();
+    let ort_ver = sherpa_onnx::onnxruntime_version();
+    if sherpa_ver.is_empty() || ort_ver.is_empty() {
+        bail!("sherpa-onnx or onnxruntime version string is empty");
+    }
+
+    let cbuf = sherpa_onnx::CircularBuffer::new(1_600)
+        .context("failed to allocate sherpa-onnx CircularBuffer")?;
+    let zeros = vec![0.0_f32; FRAME_SAMPLES_16K];
+    cbuf.push(&zeros);
+    if cbuf.size() != FRAME_SAMPLES_16K as i32 {
+        bail!(
+            "unexpected sherpa-onnx CircularBuffer size: {}",
+            cbuf.size()
+        );
+    }
+    cbuf.pop(FRAME_SAMPLES_16K as i32);
+    if cbuf.size() != 0 {
+        bail!("sherpa-onnx CircularBuffer failed to pop samples");
+    }
+
+    tracing::info!(
+        total_energy,
+        sherpa_onnx_version = sherpa_ver,
+        onnxruntime_version = ort_ver,
+        "event=smoke_test_passed libopus_roundtrip=ok"
+    );
     Ok(())
 }

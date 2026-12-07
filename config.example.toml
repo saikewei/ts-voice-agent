@@ -16,7 +16,22 @@ reconnect_initial_secs = 2
 reconnect_max_secs = 60
 decoder_idle_secs = 3
 
+wake_kws_enabled = true
+wake_whisper_enabled = true
+models_dir = "models"
+kws_keywords_path = "data/keywords.txt"
+kws_prefer_int8 = true
+kws_score = 1.5
+kws_threshold = 0.25
+vad_threshold = 0.5
+vad_min_silence_ms = 1200
+vad_min_speech_ms = 250
+max_record_secs = 15
+wake_no_speech_timeout_ms = 4000
+whisper_eos_grace_ms = 350
+chime_on_wake = true
+chime_on_whisper = true
+ort_num_threads = 1
+
 echo_mode = true
-echo_max_secs = 3
-echo_silence_flush_ms = 700
 log_ts_commands = false

@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -7,16 +9,16 @@ use tokio::time::MissedTickBehavior;
 use tsclientlib::{ChannelId, ClientId, Connection, DisconnectOptions, Identity, StreamItem};
 use tsproto_packets::packets::{AudioData, OutPacket};
 
-use crate::audio::playback::{spawn_playback_task, PlaybackCommand};
-use crate::audio::pool::SpeakerPool;
-use crate::audio::DECODE_SAMPLE_RATE;
+use crate::audio::chime::{build_wake_chime, PreEncodedOpus};
+use crate::audio::perception::{PerceptionEvent, PerceptionHandle, WakeTrigger};
+use crate::audio::playback::PlaybackHandle;
 use crate::config::Config;
 use crate::health;
 use crate::ts3::identity as ts_identity;
 use crate::ts3::tracker::ClientTracker;
 
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(500);
 const DISCONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Run the resilient TS3 client loop until SIGINT / SIGTERM.
@@ -30,6 +32,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         "loaded TS3 identity"
     );
 
+    let wake_chime = build_wake_chime()?;
+    let playback_is_playing = Arc::new(AtomicBool::new(false));
+    let (perception, mut perception_rx) =
+        PerceptionHandle::spawn(&cfg, Arc::clone(&playback_is_playing))?;
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     tokio::spawn(wait_for_shutdown_signal(shutdown_tx));
 
@@ -41,7 +48,17 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
 
         let session_start = Instant::now();
-        match run_session(&cfg, &mut identity, &mut shutdown_rx).await {
+        match run_session(
+            &cfg,
+            &mut identity,
+            &wake_chime,
+            &playback_is_playing,
+            &perception,
+            &mut perception_rx,
+            &mut shutdown_rx,
+        )
+        .await
+        {
             Ok(SessionExit::Shutdown) => break,
             Ok(SessionExit::Disconnected) => {
                 tracing::warn!("TS3 event stream ended, scheduling reconnect");
@@ -51,6 +68,8 @@ pub async fn run(cfg: Config) -> Result<()> {
             }
         }
 
+        perception.reset_all();
+        while perception_rx.try_recv().is_ok() {}
         health::mark_disconnected(&cfg.health_file);
 
         // Reset backoff if the previous connection stayed healthy for at least 30 seconds.
@@ -70,6 +89,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         backoff_secs = (backoff_secs * 2).min(cfg.reconnect_max_secs);
     }
 
+    perception.shutdown();
     health::mark_disconnected(&cfg.health_file);
     tracing::info!("ts-voice-agent exited cleanly");
     Ok(())
@@ -83,6 +103,10 @@ enum SessionExit {
 async fn run_session(
     cfg: &Config,
     identity: &mut Identity,
+    wake_chime: &PreEncodedOpus,
+    playback_is_playing: &Arc<AtomicBool>,
+    perception: &PerceptionHandle,
+    perception_rx: &mut mpsc::UnboundedReceiver<PerceptionEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit> {
     let mut opts = Connection::build(cfg.server_address.clone())
@@ -109,24 +133,18 @@ async fn run_session(
     tracing::info!(
         address = %cfg.server_address,
         nickname = %cfg.nickname,
+        kws_enabled = cfg.wake_kws_enabled,
+        whisper_enabled = cfg.wake_whisper_enabled,
         echo_mode = cfg.echo_mode,
         "connecting to TeamSpeak 3 server"
     );
 
     let mut con = opts.connect()?;
 
-    let (playback_tx, playback_rx) = mpsc::channel::<PlaybackCommand>(8);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutPacket>(64);
-    let playback_handle = spawn_playback_task(playback_rx, outbound_tx);
+    let playback = PlaybackHandle::spawn(outbound_tx, Arc::clone(playback_is_playing));
 
     let mut tracker = ClientTracker::new();
-    let mut speaker_pool = SpeakerPool::new(
-        cfg.decoder_idle_timeout(),
-        cfg.echo_mode,
-        cfg.echo_max_secs,
-        cfg.echo_silence_flush(),
-    );
-
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING_INTERVAL);
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -136,6 +154,7 @@ async fn run_session(
     let exit_reason = loop {
         enum Action {
             Event(Option<std::result::Result<StreamItem, tsclientlib::Error>>),
+            Perception(Option<PerceptionEvent>),
             Outbound(Option<OutPacket>),
             Tick,
             Shutdown,
@@ -143,6 +162,7 @@ async fn run_session(
 
         let action = tokio::select! {
             ev = async { con.events().next().await } => Action::Event(ev),
+            pe = perception_rx.recv() => Action::Perception(pe),
             pkt = outbound_rx.recv() => Action::Outbound(pkt),
             _ = housekeeping.tick() => Action::Tick,
             res = shutdown_rx.changed() => {
@@ -157,7 +177,7 @@ async fn run_session(
         match action {
             Action::Shutdown => {
                 tracing::info!("shutdown signal received, disconnecting from TS3");
-                let _ = playback_tx.send(PlaybackCommand::Stop).await;
+                playback.stop();
                 if let Err(err) = con.disconnect(DisconnectOptions::new()) {
                     tracing::warn!(error = %err, "failed to send TS3 disconnect packet");
                 } else {
@@ -183,18 +203,19 @@ async fn run_session(
                 tracing::warn!("playback task channel closed unexpectedly");
                 break Ok(SessionExit::Disconnected);
             }
+            Action::Perception(Some(pe)) => {
+                handle_perception_event(cfg, &tracker, wake_chime, &playback, pe);
+            }
+            Action::Perception(None) => {
+                tracing::error!("audio perception worker exited unexpectedly");
+                break Ok(SessionExit::Disconnected);
+            }
             Action::Tick => {
-                let now = Instant::now();
-                let utterances = speaker_pool.tick(now);
-                for utt in utterances {
-                    dispatch_utterance(&tracker, &playback_tx, utt);
-                }
-
                 if is_connected && last_health_refresh.elapsed() >= HEALTH_REFRESH_INTERVAL {
                     if let Err(err) = health::mark_connected(&cfg.health_file) {
                         tracing::warn!(error = %err, "failed to refresh health heartbeat");
                     }
-                    last_health_refresh = now;
+                    last_health_refresh = Instant::now();
                 }
             }
             Action::Event(None) => {
@@ -250,7 +271,8 @@ async fn run_session(
                 StreamItem::DisconnectedTemporarily(reason) => {
                     is_connected = false;
                     health::mark_disconnected(&cfg.health_file);
-                    speaker_pool.clear();
+                    playback.stop();
+                    perception.reset_all();
                     tracker.clear();
                     tracing::warn!(
                         ?reason,
@@ -281,24 +303,7 @@ async fn run_session(
                         continue;
                     }
 
-                    match speaker_pool.on_packet(
-                        from,
-                        seq_id,
-                        is_whisper,
-                        codec,
-                        payload,
-                        Instant::now(),
-                    ) {
-                        Ok(Some(utt)) => dispatch_utterance(&tracker, &playback_tx, utt),
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                client_id = from.0,
-                                error = %err,
-                                "failed to decode incoming Opus packet"
-                            );
-                        }
-                    }
+                    perception.send_packet(from, seq_id, is_whisper, codec, payload);
                 }
                 StreamItem::MessageEvent(_)
                 | StreamItem::MessageResult(_, _)
@@ -310,28 +315,76 @@ async fn run_session(
         }
     };
 
-    drop(playback_tx);
-    let _ = playback_handle.await;
+    playback.shutdown().await;
     exit_reason
 }
 
-fn dispatch_utterance(
+fn handle_perception_event(
+    cfg: &Config,
     tracker: &ClientTracker,
-    playback_tx: &mpsc::Sender<PlaybackCommand>,
-    utt: crate::audio::pool::RecordedUtterance,
+    wake_chime: &PreEncodedOpus,
+    playback: &PlaybackHandle,
+    event: PerceptionEvent,
 ) {
-    let nickname = tracker.nickname(utt.client_id);
-    let duration_ms = utt.pcm_16k.len() * 1_000 / DECODE_SAMPLE_RATE;
-    tracing::info!(
-        client_id = utt.client_id.0,
-        nickname = %nickname,
-        whisper = utt.is_whisper,
-        samples_16k = utt.pcm_16k.len(),
-        duration_ms,
-        "captured utterance; scheduling 48kHz Opus echo"
-    );
-    if let Err(err) = playback_tx.try_send(PlaybackCommand::PlayPcm16k(utt.pcm_16k)) {
-        tracing::warn!(error = %err, "dropping echo playback because playback queue is full");
+    match event {
+        PerceptionEvent::WakeTriggered {
+            client_id,
+            trigger,
+            keyword,
+            interrupted_playback,
+        } => {
+            let nickname = tracker.nickname(client_id);
+            tracing::info!(
+                client_id = client_id.0,
+                nickname = %nickname,
+                ?trigger,
+                keyword = ?keyword,
+                barge_in = interrupted_playback,
+                "event=wake_triggered voice assistant activated"
+            );
+
+            let should_chime = match trigger {
+                WakeTrigger::Keyword => cfg.chime_on_wake,
+                WakeTrigger::Whisper => cfg.chime_on_whisper,
+            };
+
+            if should_chime {
+                playback.play_chime(&wake_chime.frames, "wake_chime");
+            } else if interrupted_playback {
+                playback.stop();
+            }
+        }
+        PerceptionEvent::UtteranceCaptured {
+            client_id,
+            trigger,
+            keyword,
+            pcm_16k,
+            duration_ms,
+        } => {
+            let nickname = tracker.nickname(client_id);
+            tracing::info!(
+                client_id = client_id.0,
+                nickname = %nickname,
+                ?trigger,
+                keyword = ?keyword,
+                samples_16k = pcm_16k.len(),
+                duration_ms,
+                "event=utterance_captured VAD utterance ready"
+            );
+
+            if cfg.echo_mode {
+                playback.play_pcm_16k(pcm_16k, "phase2_vad_echo");
+            }
+        }
+        PerceptionEvent::RecordingCancelled { client_id, reason } => {
+            let nickname = tracker.nickname(client_id);
+            tracing::info!(
+                client_id = client_id.0,
+                nickname = %nickname,
+                reason,
+                "recording cancelled"
+            );
+        }
     }
 }
 
