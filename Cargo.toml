@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Low-memory resident TeamSpeak 3 voice AI assistant"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/saikewei/ts-voice-agent"
+keywords = ["teamspeak3", "voice-assistant", "rust", "sherpa-onnx", "cosyvoice"]
+categories = ["multimedia::audio", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
