@@ -210,7 +210,8 @@ impl SessionContext {
     }
 }
 
-/// Incrementally splits streamed LLM text by punctuation while stripping `<memo>...</memo>`.
+/// Incrementally splits streamed LLM text by punctuation while stripping `<memo>...</memo>`
+/// and parsing inline `<voice:ALIAS>...</voice>` speaker switches.
 #[derive(Debug, Default)]
 pub struct SentenceSplitter {
     in_memo: bool,
@@ -218,10 +219,21 @@ pub struct SentenceSplitter {
     pending_speech: String,
     memo_buf: String,
     spoken_full: String,
+    current_voice: Option<String>,
+    trim_leading_colon: bool,
+    has_voice_tag: bool,
+    last_logged_voice: Option<Option<String>>,
+}
+
+/// One TTS sentence paired with an optional inline voice override alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpokenSegment {
+    pub voice: Option<String>,
+    pub text: String,
 }
 
 impl SentenceSplitter {
-    pub fn push_chunk(&mut self, chunk: &str) -> Vec<String> {
+    pub fn push_chunk(&mut self, chunk: &str) -> Vec<SpokenSegment> {
         let mut emitted = Vec::new();
         for ch in chunk.chars() {
             if self.in_memo {
@@ -235,20 +247,75 @@ impl SentenceSplitter {
             }
 
             if !self.pending_tag.is_empty() {
-                self.pending_tag.push(ch);
-                if "<memo>".starts_with(&self.pending_tag) {
-                    if self.pending_tag == "<memo>" {
-                        self.pending_tag.clear();
-                        self.in_memo = true;
-                    }
-                    continue;
-                } else {
+                if ch == '<' {
                     let buffered = std::mem::take(&mut self.pending_tag);
                     for bch in buffered.chars() {
                         self.push_speech_char(bch, &mut emitted);
                     }
+                    self.pending_tag.push('<');
                     continue;
                 }
+
+                self.pending_tag.push(ch);
+
+                if self.pending_tag == "<memo>" {
+                    self.pending_tag.clear();
+                    self.in_memo = true;
+                    continue;
+                }
+
+                if self.pending_tag == "</voice>" {
+                    self.pending_tag.clear();
+                    if let Some(seg) = self.take_clean_sentence() {
+                        emitted.push(seg);
+                    }
+                    self.current_voice = None;
+                    self.trim_leading_colon = false;
+                    self.has_voice_tag = true;
+                    continue;
+                }
+
+                if ch == '>'
+                    && (self.pending_tag.starts_with("<voice:")
+                        || self.pending_tag.starts_with("<voice："))
+                {
+                    let tag = std::mem::take(&mut self.pending_tag);
+                    let raw_alias = tag
+                        .strip_prefix("<voice:")
+                        .or_else(|| tag.strip_prefix("<voice："))
+                        .and_then(|s| s.strip_suffix('>'))
+                        .unwrap_or("")
+                        .trim();
+
+                    if let Some(seg) = self.take_clean_sentence() {
+                        emitted.push(seg);
+                    }
+                    self.current_voice = if raw_alias.is_empty() {
+                        None
+                    } else {
+                        Some(raw_alias.to_string())
+                    };
+                    self.trim_leading_colon = true;
+                    self.has_voice_tag = true;
+                    continue;
+                }
+
+                let valid_prefix = !matches!(ch, '\n' | '\r')
+                    && self.pending_tag.chars().count() <= 48
+                    && ("<memo>".starts_with(&self.pending_tag)
+                        || "</voice>".starts_with(&self.pending_tag)
+                        || "<voice:".starts_with(&self.pending_tag)
+                        || "<voice：".starts_with(&self.pending_tag)
+                        || self.pending_tag.starts_with("<voice:")
+                        || self.pending_tag.starts_with("<voice："));
+
+                if !valid_prefix {
+                    let buffered = std::mem::take(&mut self.pending_tag);
+                    for bch in buffered.chars() {
+                        self.push_speech_char(bch, &mut emitted);
+                    }
+                }
+                continue;
             }
 
             if ch == '<' {
@@ -261,7 +328,7 @@ impl SentenceSplitter {
         emitted
     }
 
-    fn push_speech_char(&mut self, ch: char, emitted: &mut Vec<String>) {
+    fn push_speech_char(&mut self, ch: char, emitted: &mut Vec<SpokenSegment>) {
         self.pending_speech.push(ch);
         let is_hard = matches!(ch, '。' | '！' | '？' | '；' | '\n' | '!' | '?');
         let is_soft = matches!(ch, '，' | ',')
@@ -273,7 +340,7 @@ impl SentenceSplitter {
         }
     }
 
-    pub fn finish(mut self) -> (Option<String>, String, String) {
+    pub fn finish(mut self) -> (Option<SpokenSegment>, String, String) {
         if !self.pending_tag.is_empty() && !self.in_memo {
             self.pending_speech.push_str(&self.pending_tag);
             self.pending_tag.clear();
@@ -286,19 +353,53 @@ impl SentenceSplitter {
         )
     }
 
-    fn take_clean_sentence(&mut self) -> Option<String> {
+    fn take_clean_sentence(&mut self) -> Option<SpokenSegment> {
         let raw = std::mem::take(&mut self.pending_speech);
-        let clean = sanitize_spoken_text(&raw);
+        let mut clean = sanitize_spoken_text(&raw);
+        if self.trim_leading_colon {
+            clean = clean
+                .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：')
+                .to_string();
+        }
         if clean.is_empty() {
             None
         } else {
-            if !self.spoken_full.is_empty() {
+            self.trim_leading_colon = false;
+            if self.has_voice_tag {
+                let voice_changed = self.last_logged_voice.as_ref() != Some(&self.current_voice);
+                if voice_changed {
+                    if !self.spoken_full.is_empty() {
+                        self.spoken_full.push('\n');
+                    }
+                    let label = self.current_voice.as_deref().unwrap_or("默认");
+                    self.spoken_full.push('[');
+                    self.spoken_full.push_str(label);
+                    self.spoken_full.push_str("] ");
+                    self.last_logged_voice = Some(self.current_voice.clone());
+                } else if !self.spoken_full.is_empty() {
+                    self.spoken_full.push(' ');
+                }
+            } else if !self.spoken_full.is_empty() {
                 self.spoken_full.push(' ');
             }
             self.spoken_full.push_str(&clean);
-            Some(clean)
+            Some(SpokenSegment {
+                voice: self.current_voice.clone(),
+                text: clean,
+            })
         }
     }
+}
+
+/// Split a complete script containing optional `<voice:ALIAS>` tags into ordered speech segments.
+pub fn split_spoken_segments(raw: &str) -> (Vec<SpokenSegment>, String) {
+    let mut splitter = SentenceSplitter::default();
+    let mut segments = splitter.push_chunk(raw);
+    let (trailing, spoken_full, _) = splitter.finish();
+    if let Some(last) = trailing {
+        segments.push(last);
+    }
+    (segments, spoken_full)
 }
 
 /// Remove markdown markers and raw URLs so TTS only reads clean natural speech.
@@ -365,7 +466,7 @@ impl LlmClient {
         input: TurnInput,
         meta: TurnMetadata,
         session: SessionHandle,
-        sentence_tx: mpsc::UnboundedSender<String>,
+        sentence_tx: mpsc::UnboundedSender<SpokenSegment>,
         mut on_tool_start: impl FnMut(),
     ) -> Result<TurnOutcome> {
         let now_cst = beijing_now();
@@ -376,13 +477,34 @@ impl LlmClient {
             meta.channel_members.join("、")
         };
 
+        let (active_voice_str, available_voices_str) =
+            match self.voice_manager.list_snapshot().await {
+                Ok(snap) => {
+                    let active = snap
+                        .active_alias
+                        .as_deref()
+                        .unwrap_or("default(系统原声)")
+                        .to_string();
+                    let mut names = vec!["default(系统原声)".to_string()];
+                    for v in snap.voices {
+                        names.push(format!("{}({})", v.alias, v.source_nickname));
+                    }
+                    (active, names.join("、"))
+                }
+                Err(_) => (
+                    "default(系统原声)".to_string(),
+                    "default(系统原声)".to_string(),
+                ),
+            };
+
         // Keep instructions prefix stable across turns so DashScope Session Cache hits consistently.
         let mut instructions = format!(
             "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、切换音色（包括切回默认原声）、用某人的声音说这句话或删除音色，必须调用 clone_voice / list_voices / switch_voice / speak_as / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；严禁未调用工具就口头假装操作成功；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
-             2. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼（一般1到3句话），禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
-             3. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
+             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）、整轮用某人声音或删除音色，必须调用 clone_voice / list_voices / switch_voice / speak_as / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；严禁未调用工具就口头假装操作成功；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
+             2. 支持单轮自由多音色切换表演：日常问答保持 1 到 3 句简洁口语，不要输出任何 <voice:...> 标签；只有当用户要求表演双人对口相声、频道小剧场、多角色演绎，或在一次回复中穿插多个人的声音模仿时，直接在口语台词前插入 <voice:音色名>（如 <voice:张三>你这把操作有点下饭。<voice:李四>那必须的！<voice:default>我来当裁判），系统会自动在同一段语音中无缝切换音色朗读。标签内只能填“可用音色”里出现的名字或 default，且后面不要加冒号，一般 4 到 8 句对白即可（此时无需调用 switch_voice）。\n\
+             3. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼，除 <voice:...> 和末尾 <memo>...</memo> 标签外，禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
+             4. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
             meta.bot_nickname
         );
         if let Some(summary) = session
@@ -395,8 +517,8 @@ impl LlmClient {
         }
 
         let meta_prefix = format!(
-            "[当前北京时间: {} (+08:00) | 说话人: {} | 频道成员: {}]",
-            now_cst_str, meta.speaker, members_str
+            "[当前北京时间: {} (+08:00) | 说话人: {} | 频道成员: {} | 当前音色: {} | 可用音色: {}]",
+            now_cst_str, meta.speaker, members_str, active_voice_str, available_voices_str
         );
         let user_item = match &input {
             TurnInput::AudioWavDataUri(data_uri) => json!({
@@ -645,7 +767,7 @@ impl LlmClient {
             if !full.is_empty() {
                 full.push(' ');
             }
-            full.push_str(&last);
+            full.push_str(&last.text);
         }
         let summary = sanitize_spoken_text(&full);
         if summary.is_empty() {
@@ -659,7 +781,7 @@ impl LlmClient {
         body: &Value,
         use_session_cache: bool,
         splitter: &mut SentenceSplitter,
-        sentence_tx: &mpsc::UnboundedSender<String>,
+        sentence_tx: &mpsc::UnboundedSender<SpokenSegment>,
         on_tool_activity: &mut impl FnMut(),
     ) -> std::result::Result<RoundOutput, RoundFailure> {
         let mut req = self
@@ -777,7 +899,7 @@ fn process_responses_sse_line(
     response_id: &mut Option<String>,
     input_tokens: &mut u64,
     splitter: &mut SentenceSplitter,
-    sentence_tx: &mpsc::UnboundedSender<String>,
+    sentence_tx: &mpsc::UnboundedSender<SpokenSegment>,
     on_tool_activity: &mut impl FnMut(),
 ) -> Result<()> {
     let trimmed = line.trim();
@@ -1303,10 +1425,55 @@ mod tests {
             out.push(t);
         }
 
-        assert_eq!(out, vec!["今天天气不错！", "适合出门散步 。"]);
+        let texts: Vec<&str> = out.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, vec!["今天天气不错！", "适合出门散步 。"]);
+        assert!(out.iter().all(|s| s.voice.is_none()));
         assert!(!full.contains("memo"));
         assert!(!full.contains("https://"));
         assert_eq!(memo, "询问天气");
+    }
+
+    #[test]
+    fn sentence_splitter_parses_chunked_inline_voice_tags_and_preserves_angle_math() {
+        let mut splitter = SentenceSplitter::default();
+        let mut out = Vec::new();
+
+        out.extend(splitter.push_chunk("<vo"));
+        out.extend(splitter.push_chunk("ice:老王>：今天开黑吗？"));
+        out.extend(splitter.push_chunk("<voice：张三> 必须安排上！"));
+        out.extend(splitter.push_chunk("</voice>裁判宣布：1 < 2 成立，"));
+        out.extend(splitter.push_chunk("<voice:default>大家准备发车。<memo>相声开黑</memo>"));
+
+        let (trailing, full, memo) = splitter.finish();
+        if let Some(t) = trailing {
+            out.push(t);
+        }
+
+        assert_eq!(
+            out,
+            vec![
+                SpokenSegment {
+                    voice: Some("老王".to_string()),
+                    text: "今天开黑吗？".to_string(),
+                },
+                SpokenSegment {
+                    voice: Some("张三".to_string()),
+                    text: "必须安排上！".to_string(),
+                },
+                SpokenSegment {
+                    voice: None,
+                    text: "裁判宣布：1 < 2 成立，".to_string(),
+                },
+                SpokenSegment {
+                    voice: Some("default".to_string()),
+                    text: "大家准备发车。".to_string(),
+                },
+            ]
+        );
+        assert!(full.contains("[老王] 今天开黑吗？"));
+        assert!(full.contains("[张三] 必须安排上！"));
+        assert!(full.contains("[默认] 裁判宣布：1 < 2 成立，"));
+        assert_eq!(memo, "相声开黑");
     }
 
     #[test]
@@ -1451,7 +1618,13 @@ mod tests {
         assert_eq!(response_id.as_deref(), Some("resp_abc"));
         assert_eq!(input_tokens, 512);
         assert_eq!(raw_text, "北京今天晴转多云。");
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("北京今天晴转多云。"));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(SpokenSegment {
+                voice: None,
+                text: "北京今天晴转多云。".to_string(),
+            })
+        );
         assert_eq!(function_calls.len(), 1);
         assert_eq!(function_calls[0].call_id, "call_1");
         assert_eq!(function_calls[0].name, "create_reminder");

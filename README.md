@@ -18,7 +18,7 @@ An ultra-low-memory resident **TeamSpeak 3** voice AI assistant written in Rust.
 - **Low-Footprint Native Audio Pipeline**: Connects directly as a real TS3 client via `tsclientlib` + `audiopus`, handling 48 kHz <-> 16 kHz resampling and multi-speaker Opus decoding in pure Rust (`x86-64-v2`, no AVX/AVX2 required).
 - **Local Offline Wake-Word Spotting & Silero VAD**: Uses `sherpa-onnx` (`wenetspeech-3.3M` Zipformer KWS + Silero VAD) for always-on local wake detection and endpointing before calling cloud APIs, with hot-reloaded `data/keywords.txt` and per-keyword `:score` / `#threshold` sensitivity modifiers. Supports TS3 Whisper direct wake and barge-in interruption during TTS playback.
 - **Multimodal Conversational AI (`qwen3.8-omni-flash`)**: Sends native WAV audio or text to the DashScope Responses API with stateful `previous_response_id` session memory, automatic background context compaction, live web search, and tool calling.
-- **Streaming Neural TTS (`cosyvoice-v2` / `cosyvoice-v3-flash`)**: Streams sentences token-by-token over DashScope CosyVoice WebSocket and dynamically switches model/voice per turn.
+- **Streaming Neural TTS (`cosyvoice-v2` / `cosyvoice-v3-flash`)**: Streams sentences token-by-token over DashScope CosyVoice WebSocket and dynamically switches model/voice per turn—or seamlessly mid-reply using inline `<voice:alias>` / `<voice:default>` tags for two-person crosstalk and mini-theater skits.
 - **Multi-User Voice Cloning (`cosyvoice-v3-flash`)**: Keeps an in-RAM 15-second rolling speech ring buffer per active speaker (up to 8 LRU speakers, ~3.84 MB cap). Anyone in the TS3 channel can clone their own or another member's voice via natural speech, `#clone`, or the Web Console, with cloned voice metadata persisted in Redis (or in-memory fallback).
 - **Scheduled Reminders & `#` Chat Commands**: Persistent Redis/in-memory reminder queue (`ZSET` + `HASH`) with live channel announcements, plus `#`-prefixed TS3 chat commands that avoid conflicts with `!` music bots and TS3 built-in `/` commands, including non-persistent runtime nickname switching (`#nick`).
 - **Embedded Web Console (`:8095`)**: Lightweight Axum single-page control panel with optional Bearer token auth (`TS_WEB_TOKEN`), live status telemetry, runtime toggles, direct speak/ask, reminder queue, voice clone library, nickname modal, and wake-word editor.
@@ -135,8 +135,9 @@ Send `#`-prefixed commands in the bot's TS3 channel or private chat. Only `#` is
 | `#clone [member] [alias]` | `#复刻`, `#克隆` | Clone recent speech (>= 3.0s buffered) from yourself or a channel member via `cosyvoice-v3-flash` | `#clone`<br>`#clone Alice ali` |
 | `#voices` | `#voice`, `#音色`, `#声音` | Show active voice, saved cloned voices, pending jobs, and buffered speech durations | `#voices` |
 | `#use <alias\|default>` | `#switch`, `#切换` | Switch default reply voice (`default` / `默认` restores `DASHSCOPE_TTS_VOICE`) | `#use ali`<br>`#use default` |
-| `#say [@alias] <text>` | `#说话` | Speak text directly via TTS (`@alias` temporarily overrides voice for this utterance) | `#say Hello`<br>`#say @ali Ready!` |
+| `#say [@alias] <text>` | `#说话` | Speak text directly via TTS (`@alias` switches one utterance; inline `<voice:alias>` tags enable multi-voice scripts) | `#say Hello`<br>`#say @ali Ready!` |
 | `#sayas <alias> <text>` | `#用说` | Speak a single utterance with the specified cloned voice | `#sayas ali Testing` |
+| `#theater [topic]` | `#skit`, `#crosstalk`, `#剧场`, `#小剧场`, `#相声`, `#演` | Ask the AI to perform a short crosstalk or channel mini-theater using available voices | `#theater`<br>`#theater gaming night` |
 | `#delvoice <alias>` | `#deletevoice`, `#删除音色` | Delete a cloned voice locally and from DashScope | `#delvoice ali` |
 | `#nick <name\|reset>` | `#nickname`, `#rename`, `#改名`, `#昵称` | Temporarily change the bot's TS3 nickname (3-30 chars; resets to `TS_NICKNAME` on restart) | `#nick XiaoAi 2.0`<br>`#nick reset` |
 | `#stop` | `#闭嘴`, `#停止` | Abort active turn and stop audio playback immediately | `#stop` |
@@ -150,6 +151,7 @@ After waking the assistant by voice:
 - *"Clone my voice and name it Bob."* / *"Clone Alice's voice."*
 - *"What voices are available?"* / *"Switch back to your default voice."*
 - *"Say hello to everyone using Bob's voice."*
+- *"Perform a short comedy crosstalk skit using Alice and Bob's voices."*
 - *"Clear our conversation history."*
 
 ### Embedded Web Console & API

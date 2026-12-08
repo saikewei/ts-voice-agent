@@ -18,7 +18,7 @@
 - **极低内存原生音频流水线**：通过 `tsclientlib` + `audiopus` 作为真实 TS3 客户端接入频道，在纯 Rust 进程内完成多人 Opus 解码及 48 kHz <-> 16 kHz 重采样（面向 `x86-64-v2`，不依赖 AVX/AVX2）。
 - **本地离线唤醒词 + Silero VAD**：使用 `sherpa-onnx`（`wenetspeech-3.3M` Zipformer KWS 与 Silero VAD）在本地完成持续唤醒监听与静音断句，减少无效云端请求；支持 `data/keywords.txt` 热重载以及每条规则独立的 `:score` / `#threshold` 灵敏度调节，支持 TS3 Whisper 私密语音直唤及播报期间随时打断。
 - **多模态对话引擎（`qwen3.8-omni-flash`）**：通过 DashScope Responses API 发送原生 WAV 语音或文本，支持基于 `previous_response_id` 的有状态多轮会话、后台自动压缩上下文、联网搜索与工具调用。
-- **流式神经 TTS（`cosyvoice-v2` / `cosyvoice-v3-flash`）**：按句通过 CosyVoice WebSocket 流式合成语音，支持按单轮响应动态切换合成模型与音色。
+- **流式神经 TTS（`cosyvoice-v2` / `cosyvoice-v3-flash`）**：按句通过 CosyVoice WebSocket 流式合成语音，不仅支持按单轮动态切换模型与音色，还支持在同一次回复中通过 `<voice:音色名>` / `<voice:default>` 自由切换多角色声音，实现双人对口相声与频道小剧场。
 - **频道多用户声音复刻（`cosyvoice-v3-flash`）**：在本地内存中为近期发言的最多 8 位成员滚动保留最后 15 秒有效人声（约 3.84 MB 上限）。频道内任何成员都可通过自然语音、`#clone` 指令或 Web 控制台一键复刻自己或他人的声音，复刻音色元数据持久化存储于 Redis（离线可回退内存）。
 - **定时提醒与 `#` 前缀聊天指令**：基于 Redis（`ZSET` + `HASH`）或内存的定时提醒队列，到点自动频道文字 + 语音播报；提供仅以 `#` 触发的聊天指令（避开 `!` 音乐机器人和 TS3 内置 `/` 命令），包括重启不保留的实时热改名（`#nick`）。
 - **内嵌 Web 控制台（`:8095`）**：基于 Axum 的轻量单页控制台，支持可选 Bearer Token 鉴权（`TS_WEB_TOKEN`）、实时遥测面板、运行开关热切换、直接播报/模拟提问、提醒队列管理、音色复刻库、昵称弹窗及唤醒词热编辑。
@@ -135,8 +135,9 @@ cargo run --release -- --config config.toml
 | `#clone [成员] [别名]` | `#复刻`, `#克隆` | 使用 `cosyvoice-v3-flash` 复刻自己或指定成员最近说满 3 秒的声音 | `#clone`<br>`#clone 张三 老张` |
 | `#voices` | `#voice`, `#音色`, `#声音` | 查看当前生效音色、已保存音色库、部署中任务及各成员缓存语音时长 | `#voices` |
 | `#use <音色名\|default>` | `#switch`, `#切换` | 切换后续回复默认音色；`default` / `默认` 恢复 `DASHSCOPE_TTS_VOICE` | `#use 老张`<br>`#use default` |
-| `#say [@音色名] <文本>` | `#说话` | 直接合成播报文本；支持 `@音色名` 临时指定本句音色 | `#say 晚上好`<br>`#say @老张 开团了` |
+| `#say [@音色名] <文本>` | `#说话` | 直接合成播报文本；支持 `@音色名` 指定音色或穿插 `<voice:音色名>` 多人对话脚本 | `#say 晚上好`<br>`#say @老张 开团了` |
 | `#sayas <音色名> <文本>` | `#用说` | 显式使用指定音色朗读单句 | `#sayas 老张 大家好` |
+| `#theater [主题或角色]` | `#skit`, `#crosstalk`, `#剧场`, `#小剧场`, `#相声`, `#演` | 让 AI 自由切换已有音色表演一段对口相声或频道小剧场 | `#theater`<br>`#相声 吐槽连跪` |
 | `#delvoice <音色名>` | `#deletevoice`, `#删除音色` | 删除已复刻的音色（同步清理 DashScope 云端与本地记录） | `#delvoice 老张` |
 | `#nick <新昵称\|reset>` | `#nickname`, `#rename`, `#改名`, `#昵称` | 运行时临时修改机器人 TS 昵称（3-30 字符，纯内存生效，重启恢复 `TS_NICKNAME`） | `#nick 小爱 2.0`<br>`#nick reset` |
 | `#stop` | `#闭嘴`, `#停止` | 立即打断当前思考并停止音频播报 | `#stop` |
@@ -150,6 +151,7 @@ cargo run --release -- --config config.toml
 - “复刻一下我刚才的声音，叫老王” / “克隆一下张三的声音”
 - “现在有哪些音色？” / “恢复你原来的声音”
 - “用老王的声音跟大家打个招呼”
+- “用老王和张三的声音演一段对口相声”
 - “清空之前的对话记录”
 
 ### 内嵌 Web 控制台与 API

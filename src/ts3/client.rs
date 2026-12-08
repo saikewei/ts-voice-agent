@@ -23,7 +23,7 @@ use crate::audio::wav::pcm16_to_wav_data_uri;
 use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 use crate::health;
-use crate::llm::{LlmClient, TurnInput, TurnMetadata};
+use crate::llm::{split_spoken_segments, LlmClient, SpokenSegment, TurnInput, TurnMetadata};
 use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
 use crate::state::{
     validate_ts_nickname, AgentActivity, AppState, ChannelClientInfo, ControlCommand,
@@ -42,6 +42,8 @@ use crate::web;
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(500);
 const DISCONNECT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_VOICE_SWITCHES_PER_TURN: usize = 16;
+const SPEAKER_SWITCH_PAUSE_MS: usize = 180;
 
 struct AiRuntime {
     llm: Option<Arc<LlmClient>>,
@@ -1026,6 +1028,31 @@ fn handle_chat_command(
                 Some((reply_target, chat_reply_tx.clone())),
             ));
         }
+        ChatCommand::Theater { prompt } => {
+            let clients = tracker.own_channel_clients();
+            let members: Vec<String> = clients.iter().map(|c| c.nickname.clone()).collect();
+            let text = match prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(topic) => format!(
+                    "请用当前可用音色（在每句前加 <voice:音色名> 自由切换，必要时可穿插 <voice:default> 原声）表演一段简短有趣的 4 到 8 句对口相声或频道小剧场，主题要求：{topic}"
+                ),
+                None => "请用当前可用音色（在每句前加 <voice:音色名> 自由切换，必要时可穿插 <voice:default> 原声）即兴表演一段简短搞笑的 4 到 6 句频道对口相声或小剧场。".to_string(),
+            };
+            abort_active_turn(active_turn);
+            *active_turn = Some(spawn_ai_turn_task(
+                Arc::clone(ai),
+                Arc::clone(playback),
+                msg.invoker_name,
+                Some(msg.invoker_id.0),
+                "chat_theater".to_string(),
+                members,
+                clients,
+                TurnInput::Text(text),
+            ));
+        }
         ChatCommand::Unknown(cmd_name) => {
             send_reply_text(
                 con,
@@ -1259,7 +1286,7 @@ fn spawn_ai_turn_task(
             TurnInput::AudioWavDataUri(_) => "语音输入".to_string(),
         };
 
-        let (sentence_tx, mut sentence_rx) = mpsc::unbounded_channel::<String>();
+        let (sentence_tx, mut sentence_rx) = mpsc::unbounded_channel::<SpokenSegment>();
         let tts_started = Arc::new(AtomicBool::new(false));
         let tts_started_tool = Arc::clone(&tts_started);
         let pb_tool = Arc::clone(&playback);
@@ -1281,18 +1308,26 @@ fn spawn_ai_turn_task(
                 return Ok::<(), anyhow::Error>(());
             };
 
-            let Some(first_sentence) = sentence_rx.recv().await else {
+            let Some(first_seg) = sentence_rx.recv().await else {
                 return Ok(());
             };
             tts_started.store(true, Ordering::SeqCst);
 
-            let voice_override = {
+            let base_override = {
                 let explicit = turn_voice_tts
                     .lock()
                     .expect("turn voice override lock poisoned")
                     .take();
-                if explicit.is_some() {
-                    explicit
+                if let Some(ov) = explicit {
+                    let is_default_ov = ov.model.as_deref()
+                        == Some(state_tts.voice_manager.default_model.as_str())
+                        && ov.voice.as_deref()
+                            == Some(state_tts.voice_manager.default_voice.as_str());
+                    if is_default_ov {
+                        None
+                    } else {
+                        Some(ov)
+                    }
                 } else {
                     state_tts
                         .voice_manager
@@ -1307,20 +1342,15 @@ fn spawn_ai_turn_task(
             };
             state_tts.set_activity(AgentActivity::Speaking);
 
-            let (fwd_tx, fwd_rx) = mpsc::unbounded_channel::<String>();
-            let _ = fwd_tx.send(first_sentence);
-            let forward_fut = async move {
-                while let Some(sentence) = sentence_rx.recv().await {
-                    if fwd_tx.send(sentence).is_err() {
-                        break;
-                    }
-                }
-            };
-            let (_, synth_res) = tokio::join!(
-                forward_fut,
-                tts.synthesize_stream_with_voice(fwd_rx, pcm_tx, voice_override)
-            );
-            synth_res
+            synthesize_segments_to_playback(
+                &tts,
+                &state_tts.voice_manager,
+                pcm_tx,
+                first_seg,
+                &mut sentence_rx,
+                base_override,
+            )
+            .await
         };
 
         let (llm_res, tts_res) = tokio::join!(llm_fut, tts_fut);
@@ -1509,17 +1539,141 @@ fn spawn_speak_task(
             return;
         };
 
-        let res = tts
-            .synthesize_text_with_voice(&text, pcm_tx, voice_override)
-            .await;
+        let has_inline_tags =
+            voice_query.is_none() && (text.contains("<voice:") || text.contains("<voice："));
+        let (display_text, res) = if has_inline_tags {
+            let (segments, formatted) = split_spoken_segments(&text);
+            let mut seg_iter = segments.into_iter();
+            let res = if let Some(first_seg) = seg_iter.next() {
+                let (seg_tx, mut seg_rx) = mpsc::unbounded_channel::<SpokenSegment>();
+                for seg in seg_iter {
+                    let _ = seg_tx.send(seg);
+                }
+                drop(seg_tx);
+                synthesize_segments_to_playback(
+                    tts,
+                    &ai.state.voice_manager,
+                    pcm_tx,
+                    first_seg,
+                    &mut seg_rx,
+                    voice_override,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            (
+                if formatted.is_empty() {
+                    text.clone()
+                } else {
+                    formatted
+                },
+                res,
+            )
+        } else {
+            let res = tts
+                .synthesize_text_with_voice(&text, pcm_tx, voice_override)
+                .await;
+            (text.clone(), res)
+        };
         let err_str = res.err().map(|e| {
             tracing::warn!(error = %e, trigger, "TTS speak failed");
             e.to_string()
         });
         ai.state
-            .push_turn(speaker, trigger, text.clone(), text, Vec::new(), err_str);
+            .push_turn(speaker, trigger, text, display_text, Vec::new(), err_str);
         ai.state.set_activity(AgentActivity::Idle);
     })
+}
+
+async fn resolve_segment_voice(
+    vm: &VoiceManager,
+    inline_voice: Option<&str>,
+    base_override: &Option<TtsVoiceOverride>,
+) -> Option<TtsVoiceOverride> {
+    let Some(raw) = inline_voice.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base_override.clone();
+    };
+    if crate::voice::is_reserved_default_name(raw) {
+        return None;
+    }
+    match vm.resolve_voice(raw).await {
+        Ok(Some(v)) => Some(TtsVoiceOverride {
+            model: Some(v.target_model),
+            voice: Some(v.voice_id),
+        }),
+        Ok(None) => {
+            tracing::warn!(inline_voice = %raw, "inline voice alias not found; falling back to active voice");
+            base_override.clone()
+        }
+        Err(err) => {
+            tracing::warn!(inline_voice = %raw, error = %err, "failed to resolve inline voice; falling back");
+            base_override.clone()
+        }
+    }
+}
+
+async fn synthesize_segments_to_playback(
+    tts: &Arc<dyn TtsProvider>,
+    vm: &Arc<VoiceManager>,
+    pcm_tx: mpsc::Sender<Vec<i16>>,
+    first_seg: SpokenSegment,
+    sentence_rx: &mut mpsc::UnboundedReceiver<SpokenSegment>,
+    base_override: Option<TtsVoiceOverride>,
+) -> Result<()> {
+    let pause_samples = (tts.sample_rate() as usize * SPEAKER_SWITCH_PAUSE_MS) / 1000;
+    let mut current_voice =
+        resolve_segment_voice(vm, first_seg.voice.as_deref(), &base_override).await;
+    let mut pending_seg = Some(first_seg);
+    let mut switches = 0usize;
+
+    while let Some(seg) = pending_seg.take() {
+        let (batch_tx, batch_rx) = mpsc::unbounded_channel::<String>();
+        let _ = batch_tx.send(seg.text);
+
+        let active_voice = current_voice.clone();
+        let vm_ref = Arc::clone(vm);
+        let base_ref = base_override.clone();
+        let forward_fut = async {
+            while let Some(next_seg) = sentence_rx.recv().await {
+                let next_voice = if switches < MAX_VOICE_SWITCHES_PER_TURN {
+                    resolve_segment_voice(&vm_ref, next_seg.voice.as_deref(), &base_ref).await
+                } else {
+                    active_voice.clone()
+                };
+
+                if next_voice == active_voice {
+                    if batch_tx.send(next_seg.text).is_err() {
+                        return None;
+                    }
+                } else {
+                    drop(batch_tx);
+                    return Some((next_voice, next_seg));
+                }
+            }
+            drop(batch_tx);
+            None
+        };
+
+        let (next_turn, synth_res) = tokio::join!(
+            forward_fut,
+            tts.synthesize_stream_with_voice(batch_rx, pcm_tx.clone(), active_voice.clone())
+        );
+        synth_res?;
+
+        if let Some((next_voice, next_seg)) = next_turn {
+            switches += 1;
+            if pause_samples > 0 && pcm_tx.send(vec![0_i16; pause_samples]).await.is_err() {
+                break;
+            }
+            current_voice = next_voice;
+            pending_seg = Some(next_seg);
+        } else {
+            break;
+        }
+    }
+
+    Ok(())
 }
 
 async fn wait_for_shutdown_signal(shutdown_tx: watch::Sender<bool>) {

@@ -24,6 +24,9 @@ pub enum ChatCommand {
     SetNickname {
         nickname: Option<String>,
     },
+    Theater {
+        prompt: Option<String>,
+    },
     StopPlayback,
     ClearContext,
     Help,
@@ -132,6 +135,15 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
             };
             Some(ChatCommand::SetNickname { nickname })
         }
+        "theater" | "skit" | "crosstalk" | "剧场" | "小剧场" | "相声" | "演" => {
+            let clean = tail.trim();
+            let prompt = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+            Some(ChatCommand::Theater { prompt })
+        }
         "stop" | "闭嘴" | "停止" => Some(ChatCommand::StopPlayback),
         "clear" | "清空" | "重置" => Some(ChatCommand::ClearContext),
         "help" | "帮助" | "指令" => Some(ChatCommand::Help),
@@ -151,8 +163,9 @@ pub fn help_text() -> &'static str {
      • #clone [成员昵称] [音色别名]  — 复刻自己或指定成员最近说的话（至少 3 秒，示例：#clone 或 #clone 张三 老张）\n\
      • #voices  — 查看已保存的音色和当前缓存语音\n\
      • #use <音色名|default>  — 切换默认回复音色（#use default 恢复小爱同学原声）\n\
-     • #say <文本>  — 用当前音色朗读文本（支持 #say @音色名 文本 临时指定）\n\
+     • #say <文本>  — 用当前音色朗读文本（支持 #say @音色名 文本 或穿插 <voice:音色名> 多人对话脚本）\n\
      • #sayas <音色名> <文本>  — 用指定音色朗读一句\n\
+     • #theater [主题或角色]  — 让 AI 自由切换已有音色表演对口相声 / 频道小剧场\n\
      • #delvoice <音色名>  — 删除已复刻的音色\n\
      • #nick <新昵称|reset>  — 临时修改机器人 TS 昵称（3~30 字符，重启恢复默认）\n\
      • #stop  — 立即打断当前说话\n\
@@ -324,6 +337,20 @@ mod tests {
             Some(ChatCommand::SetNickname {
                 nickname: Some("新名字".to_string()),
             })
+        );
+        assert_eq!(
+            parse_chat_command("#theater"),
+            Some(ChatCommand::Theater { prompt: None })
+        );
+        assert_eq!(
+            parse_chat_command("#相声 老王和张三吐槽连跪"),
+            Some(ChatCommand::Theater {
+                prompt: Some("老王和张三吐槽连跪".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#小剧场"),
+            Some(ChatCommand::Theater { prompt: None })
         );
         assert_eq!(parse_chat_command("#stop"), Some(ChatCommand::StopPlayback));
         assert_eq!(

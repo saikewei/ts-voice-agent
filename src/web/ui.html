@@ -1052,6 +1052,7 @@
                   <button type="button" class="quick-pill" data-prompt="频道里现在有谁？">频道里有谁</button>
                   <button type="button" class="quick-pill" data-prompt="今天北京天气怎么样？">查天气</button>
                   <button type="button" class="quick-pill" data-prompt="5分钟后提醒我喝水">5分后提醒喝水</button>
+                  <button type="button" class="quick-pill" data-prompt="用当前可用音色表演一段简短搞笑的双人对口相声">双人相声小剧场</button>
                 </div>
               </div>
               <textarea id="ask-text" placeholder="输入想对小爱同学说的话（触发完整 AI 对话与语音回复，Ctrl/Cmd + Enter 发送）..."></textarea>
@@ -1068,7 +1069,7 @@
                   <option value="default">系统原声 (default)</option>
                 </select>
               </div>
-              <textarea id="speak-text" placeholder="输入要在 TeamSpeak 频道中直接合成播报的文本（跳过 AI 生成）..."></textarea>
+              <textarea id="speak-text" placeholder="输入要在 TeamSpeak 频道中直接合成播报的文本（跳过 AI 生成；当音色为「跟随当前默认音色」时支持 <voice:音色名> 多音色对话脚本）..."></textarea>
               <div class="field-row" style="justify-content: space-between; margin-top: 8px;">
                 <label class="checkbox-label">
                   <input id="speak-send-chat" type="checkbox" checked />
@@ -1320,6 +1321,7 @@
         web_ask: { text: "控制台对话", cls: "accent" },
         web_speak: { text: "直接播报", cls: "" },
         chat_say: { text: "聊天播报", cls: "green" },
+        chat_theater: { text: "频道小剧场", cls: "amber" },
         reminder: { text: "定时提醒", cls: "amber" }
       };
 
