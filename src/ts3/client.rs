@@ -373,7 +373,7 @@ async fn run_session(
                         note.alias, note.source_nickname, note.target_model
                     ),
                     Ok(()) => format!(
-                        "✅ 音色「{}」（来自 {}，模型 {}）已复刻完成！发送 /use {} 可切换到该音色。",
+                        "✅ 音色「{}」（来自 {}，模型 {}）已复刻完成！发送 #use {} 可切换到该音色。",
                         note.alias, note.source_nickname, note.target_model, note.alias
                     ),
                     Err(err) => format!("❌ 音色「{}」复刻失败：{}", note.alias, err),
@@ -696,7 +696,7 @@ fn handle_chat_command(
                 send_reply_text(
                     con,
                     reply_target,
-                    "用法：/use <音色名|default>（使用 /voices 查看已有音色）",
+                    "用法：#use <音色名|default>（使用 #voices 查看已有音色）",
                 );
                 return;
             };
@@ -719,7 +719,7 @@ fn handle_chat_command(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
             else {
-                send_reply_text(con, reply_target, "用法：/delvoice <音色名>");
+                send_reply_text(con, reply_target, "用法：#delvoice <音色名>");
                 return;
             };
             let vm = Arc::clone(&ai.state.voice_manager);
@@ -789,7 +789,7 @@ fn handle_chat_command(
                 send_reply_text(
                     con,
                     reply_target,
-                    "用法：/say <文本> 或 /say @音色名 <文本>",
+                    "用法：#say <文本> 或 #say @音色名 <文本>",
                 );
                 return;
             }
@@ -811,7 +811,7 @@ fn handle_chat_command(
                     .filter(|s| !s.is_empty()),
                 text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             ) else {
-                send_reply_text(con, reply_target, "用法：/sayas <音色名> <文本>");
+                send_reply_text(con, reply_target, "用法：#sayas <音色名> <文本>");
                 return;
             };
             abort_active_turn(active_turn);
@@ -829,7 +829,7 @@ fn handle_chat_command(
             send_reply_text(
                 con,
                 reply_target,
-                &format!("❓ 未知指令「/{cmd_name}」，发送 /help 查看支持的所有指令。"),
+                &format!("❓ 未知指令「#{cmd_name}」，发送 #help 查看支持的所有指令。"),
             );
         }
     }
@@ -844,7 +844,7 @@ fn format_voice_list_reply(snap: &crate::voice::VoiceLibrarySnapshot) -> String 
 
     let mut lines = vec![format!("🎵 当前音色：{active_desc}")];
     if snap.voices.is_empty() {
-        lines.push("已保存音色：暂无（让频道里的人说满 3 秒后发 /clone 即可复刻）".to_string());
+        lines.push("已保存音色：暂无（让频道里的人说满 3 秒后发 #clone 即可复刻）".to_string());
     } else {
         let items: Vec<String> = snap
             .voices

@@ -43,12 +43,11 @@ impl ChatReplyTarget {
     }
 }
 
-/// Parse TS3 chat messages prefixed with `/`.
+/// Parse TS3 chat messages prefixed with `#` (ignoring markdown double-hash headers `##...`).
 pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
     let trimmed = raw.trim();
-    let rest = trimmed.strip_prefix('/')?;
-    // Ignore filesystem paths or multi-slash URLs like "/usr/bin" or "//..."
-    if rest.starts_with('/') || rest.contains('/') {
+    let rest = trimmed.strip_prefix('#')?;
+    if rest.starts_with('#') {
         return None;
     }
 
@@ -125,7 +124,7 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
         "clear" | "清空" | "重置" => Some(ChatCommand::ClearContext),
         "help" | "帮助" | "指令" => Some(ChatCommand::Help),
         _ => {
-            // Only emit Unknown for short ASCII slash commands to avoid noise.
+            // Only emit Unknown for short ASCII alphabetic `#` commands to avoid noise.
             if cmd_raw.chars().all(|c| c.is_ascii_alphabetic()) && cmd_raw.len() <= 16 {
                 Some(ChatCommand::Unknown(cmd_raw.to_string()))
             } else {
@@ -137,14 +136,14 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
 
 pub fn help_text() -> &'static str {
     "🤖 语音助手聊天指令：\n\
-     • /clone [成员昵称] [音色别名]  — 复刻自己或指定成员最近说的话（至少 3 秒，示例：/clone 或 /clone 张三 老张）\n\
-     • /voices  — 查看已保存的音色和当前缓存语音\n\
-     • /use <音色名|default>  — 切换默认回复音色（/use default 恢复小爱同学原声）\n\
-     • /say <文本>  — 用当前音色朗读文本（支持 /say @音色名 文本 临时指定）\n\
-     • /sayas <音色名> <文本>  — 用指定音色朗读一句\n\
-     • /delvoice <音色名>  — 删除已复刻的音色\n\
-     • /stop  — 立即打断当前说话\n\
-     • /clear — 清空对话上下文"
+     • #clone [成员昵称] [音色别名]  — 复刻自己或指定成员最近说的话（至少 3 秒，示例：#clone 或 #clone 张三 老张）\n\
+     • #voices  — 查看已保存的音色和当前缓存语音\n\
+     • #use <音色名|default>  — 切换默认回复音色（#use default 恢复小爱同学原声）\n\
+     • #say <文本>  — 用当前音色朗读文本（支持 #say @音色名 文本 临时指定）\n\
+     • #sayas <音色名> <文本>  — 用指定音色朗读一句\n\
+     • #delvoice <音色名>  — 删除已复刻的音色\n\
+     • #stop  — 立即打断当前说话\n\
+     • #clear — 清空对话上下文"
 }
 
 fn split_first_token(input: &str) -> (&str, &str) {
@@ -210,75 +209,77 @@ mod tests {
     #[test]
     fn parses_voice_clone_and_control_commands() {
         assert_eq!(parse_chat_command("hello everyone"), None);
-        assert_eq!(parse_chat_command("/usr/local/bin"), None);
-        assert_eq!(parse_chat_command("//comment"), None);
+        assert_eq!(parse_chat_command("/clone"), None);
+        assert_eq!(parse_chat_command("/help"), None);
         assert_eq!(parse_chat_command("!clone"), None);
         assert_eq!(parse_chat_command("!play music"), None);
         assert_eq!(parse_chat_command("！help"), None);
+        assert_eq!(parse_chat_command("##header"), None);
+        assert_eq!(parse_chat_command("#123"), None);
 
         assert_eq!(
-            parse_chat_command("/clone"),
+            parse_chat_command("#clone"),
             Some(ChatCommand::Clone {
                 target: None,
                 alias: None
             })
         );
         assert_eq!(
-            parse_chat_command("/clone 张三 老张"),
+            parse_chat_command("#clone 张三 老张"),
             Some(ChatCommand::Clone {
                 target: Some("张三".to_string()),
                 alias: Some("老张".to_string()),
             })
         );
         assert_eq!(
-            parse_chat_command(r#"/clone "User One" 机器人一号"#),
+            parse_chat_command(r#"#clone "User One" 机器人一号"#),
             Some(ChatCommand::Clone {
                 target: Some("User One".to_string()),
                 alias: Some("机器人一号".to_string()),
             })
         );
-        assert_eq!(parse_chat_command("/voices"), Some(ChatCommand::ListVoices));
+        assert_eq!(parse_chat_command("#voices"), Some(ChatCommand::ListVoices));
         assert_eq!(
-            parse_chat_command("/use default"),
+            parse_chat_command("#use default"),
             Some(ChatCommand::UseVoice {
                 target: Some("default".to_string()),
             })
         );
         assert_eq!(
-            parse_chat_command("/say 你好 世界"),
+            parse_chat_command("#say 你好 世界"),
             Some(ChatCommand::Say {
                 voice: None,
                 text: "你好 世界".to_string(),
             })
         );
         assert_eq!(
-            parse_chat_command("/say @张三 大家晚上好"),
+            parse_chat_command("#say @张三 大家晚上好"),
             Some(ChatCommand::Say {
                 voice: Some("张三".to_string()),
                 text: "大家晚上好".to_string(),
             })
         );
         assert_eq!(
-            parse_chat_command(r#"/sayas "User One" 测试一下"#),
+            parse_chat_command(r#"#sayas "User One" 测试一下"#),
             Some(ChatCommand::SayAs {
                 voice: Some("User One".to_string()),
                 text: Some("测试一下".to_string()),
             })
         );
         assert_eq!(
-            parse_chat_command("/delvoice 老张"),
+            parse_chat_command("#delvoice 老张"),
             Some(ChatCommand::DeleteVoice {
                 target: Some("老张".to_string()),
             })
         );
-        assert_eq!(parse_chat_command("/stop"), Some(ChatCommand::StopPlayback));
+        assert_eq!(parse_chat_command("#stop"), Some(ChatCommand::StopPlayback));
         assert_eq!(
-            parse_chat_command("/clear"),
+            parse_chat_command("#clear"),
             Some(ChatCommand::ClearContext)
         );
-        assert_eq!(parse_chat_command("/help"), Some(ChatCommand::Help));
+        assert_eq!(parse_chat_command("#help"), Some(ChatCommand::Help));
         assert_eq!(
-            parse_chat_command("/bogus"),
+            parse_chat_command("#bogus"),
             Some(ChatCommand::Unknown("bogus".to_string()))
         );
     }
