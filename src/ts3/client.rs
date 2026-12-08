@@ -1270,7 +1270,6 @@ fn spawn_ai_turn_task(
             .lock()
             .expect("context lock poisoned")
             .prepare_turn(Instant::now());
-        let turn_voice_override = Arc::new(std::sync::Mutex::new(None));
         let meta = TurnMetadata {
             speaker: speaker.clone(),
             speaker_id,
@@ -1278,7 +1277,6 @@ fn spawn_ai_turn_task(
             channel_clients,
             enable_search: ai.state.switches.llm_enable_search.load(Ordering::Relaxed),
             bot_nickname: ai.state.nickname(),
-            turn_voice_override: Some(Arc::clone(&turn_voice_override)),
         };
 
         let input_summary = match &input {
@@ -1301,7 +1299,6 @@ fn spawn_ai_turn_task(
         let tts_opt = ai.tts.as_ref().map(Arc::clone);
         let pb_tts = Arc::clone(&playback);
         let state_tts = ai.state.clone();
-        let turn_voice_tts = Arc::clone(&turn_voice_override);
         let tts_fut = async move {
             let Some(tts) = tts_opt else {
                 while sentence_rx.recv().await.is_some() {}
@@ -1313,29 +1310,11 @@ fn spawn_ai_turn_task(
             };
             tts_started.store(true, Ordering::SeqCst);
 
-            let base_override = {
-                let explicit = turn_voice_tts
-                    .lock()
-                    .expect("turn voice override lock poisoned")
-                    .take();
-                if let Some(ov) = explicit {
-                    let is_default_ov = ov.model.as_deref()
-                        == Some(state_tts.voice_manager.default_model.as_str())
-                        && ov.voice.as_deref()
-                            == Some(state_tts.voice_manager.default_voice.as_str());
-                    if is_default_ov {
-                        None
-                    } else {
-                        Some(ov)
-                    }
-                } else {
-                    state_tts
-                        .voice_manager
-                        .resolve_tts_override(None)
-                        .await
-                        .unwrap_or(None)
-                }
-            };
+            let base_override = state_tts
+                .voice_manager
+                .resolve_tts_override(None)
+                .await
+                .unwrap_or(None);
 
             let Some(pcm_tx) = pb_tts.start_pcm_stream(tts.sample_rate(), "cosyvoice_reply") else {
                 return Ok(());

@@ -11,7 +11,6 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::reminder::{beijing_now, parse_due_time_cst, ReminderStore};
 use crate::state::ChannelClientInfo;
-use crate::tts::TtsVoiceOverride;
 use crate::voice::{resolve_channel_client, VoiceManager};
 
 const MAX_TOOL_ROUNDS: usize = 3;
@@ -33,7 +32,6 @@ pub struct TurnMetadata {
     pub channel_clients: Vec<ChannelClientInfo>,
     pub bot_nickname: String,
     pub enable_search: bool,
-    pub turn_voice_override: Option<Arc<std::sync::Mutex<Option<TtsVoiceOverride>>>>,
 }
 
 /// Completed LLM turn summary.
@@ -483,26 +481,27 @@ impl LlmClient {
                     let active = snap
                         .active_alias
                         .as_deref()
-                        .unwrap_or("default(系统原声)")
+                        .unwrap_or("default")
                         .to_string();
-                    let mut names = vec!["default(系统原声)".to_string()];
+                    let mut names = vec!["default".to_string()];
                     for v in snap.voices {
-                        names.push(format!("{}({})", v.alias, v.source_nickname));
+                        if v.alias == v.source_nickname {
+                            names.push(v.alias);
+                        } else {
+                            names.push(format!("{}[来自{}]", v.alias, v.source_nickname));
+                        }
                     }
                     (active, names.join("、"))
                 }
-                Err(_) => (
-                    "default(系统原声)".to_string(),
-                    "default(系统原声)".to_string(),
-                ),
+                Err(_) => ("default".to_string(), "default".to_string()),
             };
 
         // Keep instructions prefix stable across turns so DashScope Session Cache hits consistently.
         let mut instructions = format!(
             "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）、整轮用某人声音或删除音色，必须调用 clone_voice / list_voices / switch_voice / speak_as / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；严禁未调用工具就口头假装操作成功；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
-             2. 支持单轮自由多音色切换表演：日常问答保持 1 到 3 句简洁口语，不要输出任何 <voice:...> 标签；只有当用户要求表演双人对口相声、频道小剧场、多角色演绎，或在一次回复中穿插多个人的声音模仿时，直接在口语台词前插入 <voice:音色名>（如 <voice:张三>你这把操作有点下饭。<voice:李四>那必须的！<voice:default>我来当裁判），系统会自动在同一段语音中无缝切换音色朗读。标签内只能填“可用音色”里出现的名字或 default，且后面不要加冒号，一般 4 到 8 句对白即可（此时无需调用 switch_voice）。\n\
+             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；严禁未调用工具就口头假装操作成功；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
+             2. 单轮临时用某个音色说话与自由多音色切换：日常普通问答不要输出任何 <voice:...> 标签，保持 1 到 3 句简洁口语；当用户要求仅在本轮用某人声音说话（如“用张三的声音夸我一句”），或要求表演双人对口相声、频道小剧场、多角色演绎、旁白加角色模仿时，不要调用工具，直接在口语台词前插入 <voice:音色名>（如 <voice:张三>你这把操作有点下饭。<voice:李四>那必须的！<voice:default>我来当裁判）。标签内必须填“可用音色”里的精确名字（不要写 [来自...]）或 default，且 > 后不要加冒号，一般 1 到 8 句对白即可。\n\
              3. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼，除 <voice:...> 和末尾 <memo>...</memo> 标签外，禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
              4. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
             meta.bot_nickname
@@ -936,6 +935,20 @@ fn process_responses_sse_line(
                 }
             }
         }
+        "response.output_text.done" => {
+            if raw_text.is_empty() {
+                if let Some(full) = parsed
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    raw_text.push_str(full);
+                    for sentence in splitter.push_chunk(full) {
+                        let _ = sentence_tx.send(sentence);
+                    }
+                }
+            }
+        }
         "response.web_search_call.in_progress" | "response.web_search_call.searching" => {
             *used_web_search = true;
             on_tool_activity();
@@ -990,6 +1003,65 @@ fn process_responses_sse_line(
                 if let Some(id) = resp_obj.get("id").and_then(Value::as_str) {
                     *response_id = Some(id.to_string());
                 }
+                if raw_text.is_empty() && function_calls.is_empty() {
+                    if let Some(items) = resp_obj.get("output").and_then(Value::as_array) {
+                        for item in items {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("message") => {
+                                    if let Some(contents) =
+                                        item.get("content").and_then(Value::as_array)
+                                    {
+                                        for part in contents {
+                                            if let Some(txt) = part
+                                                .get("text")
+                                                .and_then(Value::as_str)
+                                                .filter(|s| !s.is_empty())
+                                            {
+                                                raw_text.push_str(txt);
+                                                for sentence in splitter.push_chunk(txt) {
+                                                    let _ = sentence_tx.send(sentence);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("function_call") => {
+                                    let call_id = item
+                                        .get("call_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let name = item
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let arguments = match item.get("arguments") {
+                                        Some(Value::String(s)) => s.clone(),
+                                        Some(other) if !other.is_null() => other.to_string(),
+                                        _ => "{}".to_string(),
+                                    };
+                                    if !name.is_empty() {
+                                        function_calls.push(FunctionCallItem {
+                                            call_id,
+                                            name,
+                                            arguments,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if raw_text.is_empty() && function_calls.is_empty() {
+                        tracing::warn!(
+                            status = ?resp_obj.get("status"),
+                            incomplete = ?resp_obj.get("incomplete_details"),
+                            output = ?resp_obj.get("output"),
+                            "DashScope completed response with empty output"
+                        );
+                    }
+                }
                 if let Some(usage) = resp_obj.get("usage") {
                     if let Some(toks) = usage.get("input_tokens").and_then(Value::as_u64) {
                         *input_tokens = toks;
@@ -1032,7 +1104,7 @@ struct FunctionCallItem {
 }
 
 fn build_responses_tools(include_web_search: bool) -> Value {
-    let mut tools = Vec::with_capacity(10);
+    let mut tools = Vec::with_capacity(9);
     if include_web_search {
         tools.push(json!({ "type": "web_search" }));
     }
@@ -1122,28 +1194,13 @@ fn build_responses_tools(include_web_search: bool) -> Value {
     tools.push(json!({
         "type": "function",
         "name": "switch_voice",
-        "description": "切换后续默认回复使用的音色，传入已保存的音色名称/来源昵称，或传 default / 默认 恢复系统原声。",
+        "description": "永久切换后续所有回复使用的默认音色，传入已保存的音色名称/来源昵称，或传 default / 默认 恢复系统原声。",
         "parameters": {
             "type": "object",
             "properties": {
                 "voice_name": {
                     "type": "string",
                     "description": "目标音色名称，或传 default 恢复默认原声"
-                }
-            },
-            "required": ["voice_name"]
-        }
-    }));
-    tools.push(json!({
-        "type": "function",
-        "name": "speak_as",
-        "description": "仅在本轮回复中临时使用指定音色朗读，不修改后续默认的全局音色设置。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "voice_name": {
-                    "type": "string",
-                    "description": "本轮临时使用的音色名称，或传 default 使用系统原声"
                 }
             },
             "required": ["voice_name"]
@@ -1312,47 +1369,6 @@ async fn execute_voice_tool(
                 .to_string(),
                 Err(err) => json!({ "error": err.to_string() }).to_string(),
             }
-        }
-        "speak_as" => {
-            let Some(voice_name) = args
-                .get("voice_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return json!({ "error": "voice_name is required" }).to_string();
-            };
-
-            let override_val = if crate::voice::is_reserved_default_name(voice_name) {
-                TtsVoiceOverride {
-                    model: Some(vm.default_model.clone()),
-                    voice: Some(vm.default_voice.clone()),
-                }
-            } else {
-                match vm.resolve_voice(voice_name).await {
-                    Ok(Some(v)) => TtsVoiceOverride {
-                        model: Some(v.target_model),
-                        voice: Some(v.voice_id),
-                    },
-                    Ok(None) => {
-                        return json!({
-                            "error": format!("未找到已复刻的音色「{voice_name}」")
-                        })
-                        .to_string();
-                    }
-                    Err(err) => return json!({ "error": err.to_string() }).to_string(),
-                }
-            };
-
-            if let Some(slot) = meta.turn_voice_override.as_ref() {
-                *slot.lock().expect("turn voice override lock poisoned") = Some(override_val);
-            }
-            json!({
-                "ok": true,
-                "voice_name": voice_name,
-                "scope": "current_turn_only"
-            })
-            .to_string()
         }
         "delete_voice" => {
             let Some(voice_name) = args
@@ -1541,16 +1557,16 @@ mod tests {
         let input = vec![json!({ "role": "user", "content": "hi" })];
         let tools_with_search = build_responses_tools(true);
         let arr = tools_with_search.as_array().expect("tools array");
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 9);
         assert_eq!(arr[0]["type"], "web_search");
         assert_eq!(arr[1]["type"], "function");
         assert_eq!(arr[1]["name"], "create_reminder");
         assert_eq!(arr[4]["name"], "clear_conversation");
         assert_eq!(arr[5]["name"], "clone_voice");
-        assert_eq!(arr[9]["name"], "delete_voice");
+        assert_eq!(arr[8]["name"], "delete_voice");
 
         let tools_without_search = build_responses_tools(false);
-        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(9));
+        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(8));
 
         let stateful = build_responses_request_body(
             "qwen3.8-omni-flash",
@@ -1666,7 +1682,6 @@ mod tests {
             channel_clients: Vec::new(),
             bot_nickname: cfg.nickname.clone(),
             enable_search: true,
-            turn_voice_override: None,
         };
         let mut session = SessionContext::new(900, 20, 16_000);
         let mut failures: Vec<String> = Vec::new();
@@ -1895,6 +1910,245 @@ mod tests {
         assert!(
             failures.is_empty(),
             "live E2E failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live DashScope Responses API to verify inline <voice:...> tag stability"]
+    async fn live_dashscope_multi_voice_tag_stability() {
+        use std::collections::HashSet;
+
+        use crate::config::Config;
+        use crate::state::RuntimeSwitches;
+        use crate::voice::{
+            is_reserved_default_name, ClonedVoice, MemoryVoiceStore, RollingSpeechBank, VoiceStore,
+        };
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cfg = Config::load(None).expect("Config::load should succeed");
+        let reminder_store: Arc<dyn ReminderStore> = Arc::new(MemoryReminderStore::default());
+        let voice_store = Arc::new(MemoryVoiceStore::default());
+        for (idx, (alias, nick)) in [
+            ("老王", "LaoWang"),
+            ("张三", "ZhangSan"),
+            ("小美", "XiaoMei"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            voice_store
+                .upsert(ClonedVoice {
+                    alias: alias.to_string(),
+                    voice_id: format!("cosyvoice-v3-flash-test-{idx}"),
+                    target_model: "cosyvoice-v3-flash".to_string(),
+                    source_nickname: nick.to_string(),
+                    created_by: "Tester".to_string(),
+                    created_at_unix: 1_700_000_000 + idx as i64,
+                    created_at_cst: "2023-11-15 06:13:20".to_string(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                voice_store,
+                Arc::new(RollingSpeechBank::default()),
+                Arc::new(RuntimeSwitches::from_config(&cfg)),
+            )
+            .expect("VoiceManager::from_config"),
+        );
+        let vm_handle = Arc::clone(&voice_manager);
+        let llm = LlmClient::new(&cfg, reminder_store, voice_manager)
+            .expect("LlmClient::new")
+            .expect("DASHSCOPE_API_KEY must be set in .env for live test");
+
+        let cases = [
+            "让老王和张三说一段吐槽打游戏连跪的对口相声",
+            "你先用自己的原声讲个冷笑话开头，最后用老王的声音把反转包袱抖出来",
+            "用老王、张三和小美三个人演一段商量今晚吃什么的小剧场",
+            "请用当前可用音色（在每句前加 <voice:音色名> 自由切换，必要时可穿插 <voice:default> 原声）即兴表演一段简短搞笑的 4 到 6 句频道对口相声或小剧场。",
+            "简单跟我打个招呼，一句话就行",
+            "用张三的声音夸我一句",
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        for pass in 1..=2 {
+            for (idx, prompt) in cases.iter().enumerate() {
+                let case_num = idx + 1;
+                let meta = TurnMetadata {
+                    speaker: "Tester".to_string(),
+                    speaker_id: None,
+                    channel_members: vec![
+                        "LaoWang".to_string(),
+                        "ZhangSan".to_string(),
+                        "XiaoMei".to_string(),
+                    ],
+                    channel_clients: Vec::new(),
+                    bot_nickname: cfg.nickname.clone(),
+                    enable_search: false,
+                };
+
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                match llm
+                    .run_turn(
+                        TurnInput::Text((*prompt).to_string()),
+                        meta,
+                        SessionHandle::default(),
+                        tx,
+                        || {},
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        let mut segments = Vec::new();
+                        while let Some(seg) = rx.recv().await {
+                            segments.push(seg);
+                        }
+
+                        let mut resolved_ids: HashSet<String> = HashSet::new();
+                        let mut resolved_aliases: HashSet<String> = HashSet::new();
+                        let mut has_default_seg = false;
+                        for seg in &segments {
+                            if seg.text.contains("<voice") || seg.text.contains("</voice") {
+                                failures.push(format!(
+                                    "pass {pass} case {case_num}: raw voice tag leaked into segment text: {:?}",
+                                    seg
+                                ));
+                            }
+                            match seg.voice.as_deref() {
+                                None => has_default_seg = true,
+                                Some(name) if is_reserved_default_name(name) => {
+                                    has_default_seg = true;
+                                }
+                                Some(name) => match vm_handle.resolve_voice(name).await {
+                                    Ok(Some(v)) => {
+                                        resolved_ids.insert(v.voice_id);
+                                        resolved_aliases.insert(v.alias);
+                                    }
+                                    Ok(None) => {
+                                        failures.push(format!(
+                                            "pass {pass} case {case_num}: unresolved inline voice name {name:?}"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        failures.push(format!(
+                                            "pass {pass} case {case_num}: resolve_voice({name:?}) error: {err}"
+                                        ));
+                                    }
+                                },
+                            }
+                        }
+
+                        println!(
+                            "[pass {pass} case {case_num}/6] tools={:?} aliases={:?} default={has_default_seg} segments_len={} reply={:?}",
+                            out.tools_used,
+                            resolved_aliases,
+                            segments.len(),
+                            out.spoken_reply
+                        );
+
+                        match case_num {
+                            1 => {
+                                if segments.len() < 4 {
+                                    failures.push(format!(
+                                        "pass {pass} case 1: expected >= 4 segments, got {}",
+                                        segments.len()
+                                    ));
+                                }
+                                if !resolved_ids.contains("cosyvoice-v3-flash-test-0")
+                                    || !resolved_ids.contains("cosyvoice-v3-flash-test-1")
+                                {
+                                    failures.push(format!(
+                                        "pass {pass} case 1: expected 老王 & 张三 resolved, got {:?}",
+                                        resolved_aliases
+                                    ));
+                                }
+                                if out.tools_used.iter().any(|t| t == "switch_voice") {
+                                    failures.push(format!(
+                                        "pass {pass} case 1: unexpected switch_voice call {:?}",
+                                        out.tools_used
+                                    ));
+                                }
+                            }
+                            2 => {
+                                if !resolved_ids.contains("cosyvoice-v3-flash-test-0")
+                                    || !has_default_seg
+                                {
+                                    failures.push(format!(
+                                        "pass {pass} case 2: expected default + 老王, got aliases={:?} default={has_default_seg}",
+                                        resolved_aliases
+                                    ));
+                                }
+                                if out.tools_used.iter().any(|t| t == "switch_voice") {
+                                    failures.push(format!(
+                                        "pass {pass} case 2: unexpected switch_voice call {:?}",
+                                        out.tools_used
+                                    ));
+                                }
+                            }
+                            3 => {
+                                if !resolved_ids.contains("cosyvoice-v3-flash-test-0")
+                                    || !resolved_ids.contains("cosyvoice-v3-flash-test-1")
+                                    || !resolved_ids.contains("cosyvoice-v3-flash-test-2")
+                                {
+                                    failures.push(format!(
+                                        "pass {pass} case 3: expected all 3 voices, got {:?}",
+                                        resolved_aliases
+                                    ));
+                                }
+                            }
+                            4 => {
+                                if segments.len() < 4 || resolved_ids.len() < 2 {
+                                    failures.push(format!(
+                                        "pass {pass} case 4: expected >= 4 segments and >= 2 cloned voices, got len={} aliases={:?}",
+                                        segments.len(),
+                                        resolved_aliases
+                                    ));
+                                }
+                            }
+                            5 => {
+                                if segments.iter().any(|s| s.voice.is_some()) || segments.is_empty()
+                                {
+                                    failures.push(format!(
+                                        "pass {pass} case 5: ordinary Q&A misfired or empty: {:?}",
+                                        segments
+                                    ));
+                                }
+                            }
+                            6 => {
+                                if !resolved_ids.contains("cosyvoice-v3-flash-test-1")
+                                    || segments.is_empty()
+                                {
+                                    failures.push(format!(
+                                        "pass {pass} case 6: expected non-empty 张三 inline voice, got aliases={:?} segments={:?}",
+                                        resolved_aliases, segments
+                                    ));
+                                }
+                                if out.tools_used.iter().any(|t| t == "switch_voice") {
+                                    failures.push(format!(
+                                        "pass {pass} case 6: unexpected switch_voice call {:?}",
+                                        out.tools_used
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(err) => {
+                        failures.push(format!(
+                            "pass {pass} case {case_num}: run_turn failed: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "live multi-voice probe failures:\n{}",
             failures.join("\n")
         );
     }
