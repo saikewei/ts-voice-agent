@@ -24,11 +24,15 @@ use crate::config::Config;
 use crate::health;
 use crate::llm::{LlmClient, TurnInput, TurnMetadata};
 use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
-use crate::state::{AgentActivity, AppState, ControlCommand, RuntimeSwitches};
+use crate::state::{AgentActivity, AppState, ChannelClientInfo, ControlCommand, RuntimeSwitches};
+use crate::ts3::commands::{help_text, parse_chat_command, ChatCommand, ChatReplyTarget};
 use crate::ts3::identity as ts_identity;
-use crate::ts3::tracker::ClientTracker;
+use crate::ts3::tracker::{ClientTracker, IncomingTextMessage};
 use crate::tts::cosyvoice::CosyVoiceTts;
-use crate::tts::TtsProvider;
+use crate::tts::{TtsProvider, TtsVoiceOverride};
+use crate::voice::{
+    build_voice_store, resolve_channel_client, RollingSpeechBank, VoiceManager, VoiceNotification,
+};
 use crate::web;
 
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -61,16 +65,26 @@ pub async fn run(cfg: Config) -> Result<()> {
     let switches = Arc::new(RuntimeSwitches::from_config(&cfg));
     let active_decoders = Arc::new(AtomicUsize::new(0));
     let playback_is_playing = Arc::new(AtomicBool::new(false));
+    let rolling_bank = Arc::new(RollingSpeechBank::default());
 
     let (perception, mut perception_rx) = PerceptionHandle::spawn(
         &cfg,
         Arc::clone(&switches),
         Arc::clone(&active_decoders),
         Arc::clone(&playback_is_playing),
+        Arc::clone(&rolling_bank),
     )?;
 
     let reminders = build_reminder_store(&cfg).await?;
-    let llm = LlmClient::new(&cfg, Arc::clone(&reminders))?.map(Arc::new);
+    let voice_store = build_voice_store(&cfg).await?;
+    let voice_manager = Arc::new(VoiceManager::from_config(
+        &cfg,
+        voice_store,
+        rolling_bank,
+        Arc::clone(&switches),
+    )?);
+    let llm =
+        LlmClient::new(&cfg, Arc::clone(&reminders), Arc::clone(&voice_manager))?.map(Arc::new);
     let tts: Option<Arc<dyn TtsProvider>> =
         CosyVoiceTts::new(&cfg).map(|p| Arc::new(p) as Arc<dyn TtsProvider>);
 
@@ -81,6 +95,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::clone(&switches),
         Arc::clone(&active_decoders),
         Arc::clone(&reminders),
+        Arc::clone(&voice_manager),
         llm.is_some(),
         tts.is_some(),
         control_tx,
@@ -100,6 +115,10 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let (due_tx, mut due_rx) = mpsc::unbounded_channel::<Reminder>();
     let scheduler_handle = spawn_reminder_scheduler(reminders, due_tx, shutdown_rx.clone());
+
+    let (voice_notify_tx, mut voice_notify_rx) = mpsc::unbounded_channel::<VoiceNotification>();
+    let clone_poll_handle =
+        spawn_voice_clone_poller(voice_manager, voice_notify_tx, shutdown_rx.clone());
 
     let web_handle = if cfg.web_enabled {
         Some(
@@ -131,6 +150,7 @@ pub async fn run(cfg: Config) -> Result<()> {
             &perception,
             &mut perception_rx,
             &mut due_rx,
+            &mut voice_notify_rx,
             &mut control_rx,
             &mut shutdown_rx,
         )
@@ -172,6 +192,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         let _ = wh.await;
     }
     let _ = scheduler_handle.await;
+    let _ = clone_poll_handle.await;
     perception.shutdown();
     health::mark_disconnected(&cfg.health_file);
     tracing::info!("ts-voice-agent exited cleanly");
@@ -192,6 +213,7 @@ async fn run_session(
     perception: &PerceptionHandle,
     perception_rx: &mut mpsc::UnboundedReceiver<PerceptionEvent>,
     due_rx: &mut mpsc::UnboundedReceiver<Reminder>,
+    voice_notify_rx: &mut mpsc::UnboundedReceiver<VoiceNotification>,
     control_rx: &mut mpsc::Receiver<ControlCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit> {
@@ -237,8 +259,10 @@ async fn run_session(
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING_INTERVAL);
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    let (chat_reply_tx, mut chat_reply_rx) = mpsc::unbounded_channel::<(ChatReplyTarget, String)>();
     let mut is_connected = false;
     let mut last_health_refresh = Instant::now() - HEALTH_REFRESH_INTERVAL;
+    let mut last_bank_prune = Instant::now();
     let mut active_turn: Option<JoinHandle<()>> = None;
 
     let exit_reason = loop {
@@ -246,6 +270,8 @@ async fn run_session(
             Event(Option<std::result::Result<StreamItem, tsclientlib::Error>>),
             Perception(Option<PerceptionEvent>),
             DueReminder(Option<Reminder>),
+            VoiceNotify(Option<VoiceNotification>),
+            ChatReply(Option<(ChatReplyTarget, String)>),
             Control(Option<ControlCommand>),
             Outbound(Option<OutPacket>),
             Tick,
@@ -256,6 +282,8 @@ async fn run_session(
             ev = async { con.events().next().await } => Action::Event(ev),
             pe = perception_rx.recv() => Action::Perception(pe),
             rem = due_rx.recv() => Action::DueReminder(rem),
+            vn = voice_notify_rx.recv() => Action::VoiceNotify(vn),
+            cr = chat_reply_rx.recv() => Action::ChatReply(cr),
             ctrl = control_rx.recv() => Action::Control(ctrl),
             pkt = outbound_rx.recv() => Action::Outbound(pkt),
             _ = housekeeping.tick() => Action::Tick,
@@ -321,9 +349,46 @@ async fn run_session(
                     rem.creator,
                     "reminder",
                     text,
+                    None,
+                    None,
                 ));
             }
             Action::DueReminder(None) => {}
+            Action::VoiceNotify(Some(note)) => {
+                tracing::info!(
+                    alias = %note.alias,
+                    voice_id = %note.voice_id,
+                    source = %note.source_nickname,
+                    created_by = %note.created_by,
+                    ok = note.result.is_ok(),
+                    "voice clone job finished"
+                );
+                let target = match note.notify_client_id {
+                    Some(cid) => ChatReplyTarget::Private(ClientId(cid)),
+                    None => ChatReplyTarget::Channel,
+                };
+                let text = match &note.result {
+                    Ok(()) if note.auto_activate => format!(
+                        "✅ 音色「{}」（来自 {}，模型 {}）已复刻完成并设为当前默认音色！",
+                        note.alias, note.source_nickname, note.target_model
+                    ),
+                    Ok(()) => format!(
+                        "✅ 音色「{}」（来自 {}，模型 {}）已复刻完成！发送 !use {} 可切换到该音色。",
+                        note.alias, note.source_nickname, note.target_model, note.alias
+                    ),
+                    Err(err) => format!("❌ 音色「{}」复刻失败：{}", note.alias, err),
+                };
+                if is_connected {
+                    send_reply_text(&mut con, target, &text);
+                }
+            }
+            Action::VoiceNotify(None) => {}
+            Action::ChatReply(Some((target, text))) => {
+                if is_connected {
+                    send_reply_text(&mut con, target, &text);
+                }
+            }
+            Action::ChatReply(None) => {}
             Action::Control(Some(ctrl)) => match ctrl {
                 ControlCommand::StopPlayback => {
                     abort_active_turn(&mut active_turn);
@@ -333,6 +398,7 @@ async fn run_session(
                 ControlCommand::SpeakText {
                     text,
                     send_channel_message,
+                    voice,
                 } => {
                     if send_channel_message && is_connected {
                         send_channel_text(&mut con, &text);
@@ -344,17 +410,22 @@ async fn run_session(
                         "控制台".to_string(),
                         "web_speak",
                         text,
+                        voice,
+                        None,
                     ));
                 }
                 ControlCommand::AskText { speaker, text } => {
                     abort_active_turn(&mut active_turn);
-                    let members = tracker.own_channel_members();
+                    let clients = tracker.own_channel_clients();
+                    let members = clients.iter().map(|c| c.nickname.clone()).collect();
                     active_turn = Some(spawn_ai_turn_task(
                         Arc::clone(ai),
                         Arc::clone(&playback),
                         speaker,
+                        None,
                         "web_ask".to_string(),
                         members,
+                        clients,
                         TurnInput::Text(text),
                     ));
                 }
@@ -378,6 +449,10 @@ async fn run_session(
                     }
                     last_health_refresh = Instant::now();
                 }
+                if last_bank_prune.elapsed() >= Duration::from_secs(60) {
+                    ai.state.voice_manager.bank.prune_idle();
+                    last_bank_prune = Instant::now();
+                }
             }
             Action::Event(None) => {
                 break Ok(SessionExit::Disconnected);
@@ -387,11 +462,24 @@ async fn run_session(
             }
             Action::Event(Some(Ok(item))) => match item {
                 StreamItem::BookEvents(events) => {
+                    let mut parsed_commands = Vec::new();
                     if let Ok(state) = con.get_state() {
                         let first_connect = !is_connected;
-                        tracker.handle_book_events(&events, state, !first_connect);
+                        let updates = tracker.handle_book_events(&events, state, !first_connect);
+                        for left_id in updates.left_clients {
+                            ai.state.voice_manager.bank.remove_speaker(left_id);
+                        }
+
                         let channel_name = tracker.own_channel_name(state);
-                        let members = tracker.own_channel_members();
+                        let clients = tracker.own_channel_clients();
+                        let members: Vec<String> =
+                            clients.iter().map(|c| c.nickname.clone()).collect();
+                        let sync_pairs: Vec<(u16, String)> = clients
+                            .iter()
+                            .map(|c| (c.client_id, c.nickname.clone()))
+                            .collect();
+                        ai.state.voice_manager.bank.sync_nicknames(&sync_pairs);
+
                         if first_connect {
                             is_connected = true;
                             if let Err(err) = health::mark_connected(&cfg.health_file) {
@@ -406,6 +494,8 @@ async fn run_session(
                                 channel_name.clone(),
                                 members.clone(),
                             );
+                            ai.state
+                                .update_channel_clients(channel_name.clone(), clients);
                             tracing::info!(
                                 server = %server_name,
                                 channel = %channel_name,
@@ -414,8 +504,37 @@ async fn run_session(
                                 "event=ts_connected connected to TeamSpeak 3 server"
                             );
                         } else {
-                            ai.state.update_members(channel_name, members);
+                            ai.state.update_channel_clients(channel_name, clients);
                         }
+
+                        let own_id = tracker.own_client_id();
+                        for msg in updates.messages {
+                            if Some(msg.invoker_id) == own_id {
+                                continue;
+                            }
+                            let Some(reply_target) =
+                                ChatReplyTarget::from_message_target(msg.target, msg.invoker_id)
+                            else {
+                                continue;
+                            };
+                            if let Some(cmd) = parse_chat_command(&msg.message) {
+                                parsed_commands.push((msg, reply_target, cmd));
+                            }
+                        }
+                    }
+
+                    for (msg, reply_target, cmd) in parsed_commands {
+                        handle_chat_command(
+                            &mut con,
+                            ai,
+                            &tracker,
+                            &playback,
+                            &mut active_turn,
+                            &chat_reply_tx,
+                            msg,
+                            reply_target,
+                            cmd,
+                        );
                     }
                 }
                 StreamItem::IdentityLevelIncreasing(needed) => {
@@ -505,14 +624,292 @@ fn abort_active_turn(active_turn: &mut Option<JoinHandle<()>>) {
 }
 
 fn send_channel_text(con: &mut Connection, message: &str) {
+    send_reply_text(con, ChatReplyTarget::Channel, message);
+}
+
+fn send_reply_text(con: &mut Connection, target: ChatReplyTarget, message: &str) {
+    let (mode, target_client_id) = match target {
+        ChatReplyTarget::Channel => (TextMessageTargetMode::Channel, None),
+        ChatReplyTarget::Private(client_id) => (TextMessageTargetMode::Client, Some(client_id)),
+    };
     let msg = OutSendTextMessagePart {
-        target: TextMessageTargetMode::Channel,
-        target_client_id: None,
+        target: mode,
+        target_client_id,
         message: Cow::Borrowed(message),
     };
     if let Err(err) = msg.send(con) {
-        tracing::warn!(error = %err, "failed to send TS3 channel text message");
+        tracing::warn!(error = %err, ?target, "failed to send TS3 text message");
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_chat_command(
+    con: &mut Connection,
+    ai: &Arc<AiRuntime>,
+    tracker: &ClientTracker,
+    playback: &Arc<PlaybackHandle>,
+    active_turn: &mut Option<JoinHandle<()>>,
+    chat_reply_tx: &mpsc::UnboundedSender<(ChatReplyTarget, String)>,
+    msg: IncomingTextMessage,
+    reply_target: ChatReplyTarget,
+    cmd: ChatCommand,
+) {
+    let notify_client_id = match reply_target {
+        ChatReplyTarget::Channel => None,
+        ChatReplyTarget::Private(cid) => Some(cid.0),
+    };
+
+    match cmd {
+        ChatCommand::Help => {
+            send_reply_text(con, reply_target, help_text());
+        }
+        ChatCommand::StopPlayback => {
+            abort_active_turn(active_turn);
+            playback.stop();
+            ai.state.set_activity(AgentActivity::Idle);
+            send_reply_text(con, reply_target, "⏹️ 已停止当前播放。");
+        }
+        ChatCommand::ClearContext => {
+            ai.state
+                .context
+                .lock()
+                .expect("context lock poisoned")
+                .clear();
+            send_reply_text(con, reply_target, "🧹 已清空当前对话上下文。");
+        }
+        ChatCommand::ListVoices => {
+            let vm = Arc::clone(&ai.state.voice_manager);
+            let tx = chat_reply_tx.clone();
+            tokio::spawn(async move {
+                let text = match vm.list_snapshot().await {
+                    Ok(snap) => format_voice_list_reply(&snap),
+                    Err(err) => format!("❌ 获取音色列表失败：{err}"),
+                };
+                let _ = tx.send((reply_target, text));
+            });
+        }
+        ChatCommand::UseVoice { target } => {
+            let Some(target) = target
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "用法：!use <音色名|default>（使用 !voices 查看已有音色）",
+                );
+                return;
+            };
+            let vm = Arc::clone(&ai.state.voice_manager);
+            let tx = chat_reply_tx.clone();
+            tokio::spawn(async move {
+                let text = match vm.switch_active(&target).await {
+                    Ok(Some(v)) => format!(
+                        "🔊 已切换当前回复音色为「{}」（来自 {}，模型 {}）。",
+                        v.alias, v.source_nickname, v.target_model
+                    ),
+                    Ok(None) => format!("🔊 已恢复系统默认音色（{}）。", vm.default_voice),
+                    Err(err) => format!("❌ {err}"),
+                };
+                let _ = tx.send((reply_target, text));
+            });
+        }
+        ChatCommand::DeleteVoice { target } => {
+            let Some(target) = target
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                send_reply_text(con, reply_target, "用法：!delvoice <音色名>");
+                return;
+            };
+            let vm = Arc::clone(&ai.state.voice_manager);
+            let tx = chat_reply_tx.clone();
+            tokio::spawn(async move {
+                let text = match vm.delete_voice(&target).await {
+                    Ok(removed) => format!("🗑️ 已删除音色「{}」。", removed.alias),
+                    Err(err) => format!("❌ {err}"),
+                };
+                let _ = tx.send((reply_target, text));
+            });
+        }
+        ChatCommand::Clone { target, alias } => {
+            let clients = tracker.own_channel_clients();
+            let resolved = match target.as_deref() {
+                None => Ok((msg.invoker_id.0, msg.invoker_name.clone())),
+                Some(raw) => {
+                    let clean = raw.trim().trim_start_matches('@').trim();
+                    let lower = clean.to_ascii_lowercase();
+                    if clean.is_empty()
+                        || clean == "我"
+                        || clean == "自己"
+                        || lower == "me"
+                        || lower == "self"
+                    {
+                        Ok((msg.invoker_id.0, msg.invoker_name.clone()))
+                    } else {
+                        resolve_channel_client(&clients, clean)
+                            .map(|c| (c.client_id, c.nickname.clone()))
+                    }
+                }
+            };
+            let (source_id, source_name) = match resolved {
+                Ok(pair) => pair,
+                Err(err) => {
+                    send_reply_text(con, reply_target, &format!("❌ {err}"));
+                    return;
+                }
+            };
+            let vm = Arc::clone(&ai.state.voice_manager);
+            let tx = chat_reply_tx.clone();
+            let created_by = msg.invoker_name.clone();
+            tokio::spawn(async move {
+                let text = match vm
+                    .start_clone_from_buffer(
+                        source_id,
+                        Some(&source_name),
+                        alias.as_deref(),
+                        &created_by,
+                        true,
+                        notify_client_id,
+                    )
+                    .await
+                {
+                    Ok(res) => format!(
+                        "🎙️ 已截取「{}」最近 {:.1} 秒语音提交 {} 复刻（音色名：{}），部署完成后会自动切换并通知。",
+                        res.source_nickname, res.duration_secs, vm.clone_model, res.alias
+                    ),
+                    Err(err) => format!("❌ 复刻失败：{err}"),
+                };
+                let _ = tx.send((reply_target, text));
+            });
+        }
+        ChatCommand::Say { voice, text } => {
+            let clean_text = text.trim().to_string();
+            if clean_text.is_empty() {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "用法：!say <文本> 或 !say @音色名 <文本>",
+                );
+                return;
+            }
+            abort_active_turn(active_turn);
+            *active_turn = Some(spawn_speak_task(
+                Arc::clone(ai),
+                Arc::clone(playback),
+                msg.invoker_name,
+                "chat_say",
+                clean_text,
+                voice,
+                Some((reply_target, chat_reply_tx.clone())),
+            ));
+        }
+        ChatCommand::SayAs { voice, text } => {
+            let (Some(voice_name), Some(clean_text)) = (
+                voice
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            ) else {
+                send_reply_text(con, reply_target, "用法：!sayas <音色名> <文本>");
+                return;
+            };
+            abort_active_turn(active_turn);
+            *active_turn = Some(spawn_speak_task(
+                Arc::clone(ai),
+                Arc::clone(playback),
+                msg.invoker_name,
+                "chat_say",
+                clean_text,
+                Some(voice_name),
+                Some((reply_target, chat_reply_tx.clone())),
+            ));
+        }
+        ChatCommand::Unknown(cmd_name) => {
+            send_reply_text(
+                con,
+                reply_target,
+                &format!("❓ 未知指令「{cmd_name}」，发送 !help 查看支持的所有指令。"),
+            );
+        }
+    }
+}
+
+fn format_voice_list_reply(snap: &crate::voice::VoiceLibrarySnapshot) -> String {
+    let active_desc = snap
+        .active_alias
+        .as_deref()
+        .map(|a| format!("「{a}」"))
+        .unwrap_or_else(|| format!("系统原声 ({})", snap.default_voice));
+
+    let mut lines = vec![format!("🎵 当前音色：{active_desc}")];
+    if snap.voices.is_empty() {
+        lines.push("已保存音色：暂无（让频道里的人说满 3 秒后发 !clone 即可复刻）".to_string());
+    } else {
+        let items: Vec<String> = snap
+            .voices
+            .iter()
+            .map(|v| {
+                if snap.active_alias.as_deref() == Some(v.alias.as_str()) {
+                    format!("*{}({})", v.alias, v.source_nickname)
+                } else {
+                    format!("{}({})", v.alias, v.source_nickname)
+                }
+            })
+            .collect();
+        lines.push(format!(
+            "已保存音色（{}）：{}",
+            items.len(),
+            items.join("、")
+        ));
+    }
+
+    if !snap.pending_clones.is_empty() {
+        let pending: Vec<String> = snap
+            .pending_clones
+            .iter()
+            .map(|p| format!("{}[{}s]", p.alias, p.elapsed_secs))
+            .collect();
+        lines.push(format!("部署中：{}", pending.join("、")));
+    }
+
+    if !snap.buffered_speakers.is_empty() {
+        let bufs: Vec<String> = snap
+            .buffered_speakers
+            .iter()
+            .map(|b| format!("{}({:.1}s)", b.nickname, b.duration_secs))
+            .collect();
+        lines.push(format!("可复刻语音缓存：{}", bufs.join("、")));
+    }
+    lines.join("\n")
+}
+
+fn spawn_voice_clone_poller(
+    voice_manager: Arc<VoiceManager>,
+    notify_tx: mpsc::UnboundedSender<VoiceNotification>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    for note in voice_manager.poll_pending_clones().await {
+                        if notify_tx.send(note).is_err() {
+                            return;
+                        }
+                    }
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_ok() && *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn handle_perception_event(
@@ -579,7 +976,8 @@ fn handle_perception_event(
             }
 
             let data_uri = pcm16_to_wav_data_uri(&pcm_16k, DECODE_SAMPLE_RATE as u32);
-            let members = tracker.own_channel_members();
+            let clients = tracker.own_channel_clients();
+            let members = clients.iter().map(|c| c.nickname.clone()).collect();
             let trigger_name = match trigger {
                 WakeTrigger::Keyword => "kws",
                 WakeTrigger::Whisper => "whisper",
@@ -590,8 +988,10 @@ fn handle_perception_event(
                 Arc::clone(ai),
                 Arc::clone(playback),
                 nickname,
+                Some(client_id.0),
                 trigger_name.to_string(),
                 members,
+                clients,
                 TurnInput::AudioWavDataUri(data_uri),
             ));
         }
@@ -608,12 +1008,15 @@ fn handle_perception_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_ai_turn_task(
     ai: Arc<AiRuntime>,
     playback: Arc<PlaybackHandle>,
     speaker: String,
+    speaker_id: Option<u16>,
     trigger: String,
     channel_members: Vec<String>,
+    channel_clients: Vec<ChannelClientInfo>,
     input: TurnInput,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -639,11 +1042,15 @@ fn spawn_ai_turn_task(
             .lock()
             .expect("context lock poisoned")
             .prepare_turn(Instant::now());
+        let turn_voice_override = Arc::new(std::sync::Mutex::new(None));
         let meta = TurnMetadata {
             speaker: speaker.clone(),
+            speaker_id,
             channel_members,
+            channel_clients,
             bot_nickname: ai.bot_nickname.clone(),
             enable_search: ai.state.switches.llm_enable_search.load(Ordering::Relaxed),
+            turn_voice_override: Some(Arc::clone(&turn_voice_override)),
         };
 
         let input_summary = match &input {
@@ -666,6 +1073,7 @@ fn spawn_ai_turn_task(
         let tts_opt = ai.tts.as_ref().map(Arc::clone);
         let pb_tts = Arc::clone(&playback);
         let state_tts = ai.state.clone();
+        let turn_voice_tts = Arc::clone(&turn_voice_override);
         let tts_fut = async move {
             let Some(tts) = tts_opt else {
                 while sentence_rx.recv().await.is_some() {}
@@ -676,6 +1084,22 @@ fn spawn_ai_turn_task(
                 return Ok(());
             };
             tts_started.store(true, Ordering::SeqCst);
+
+            let voice_override = {
+                let explicit = turn_voice_tts
+                    .lock()
+                    .expect("turn voice override lock poisoned")
+                    .take();
+                if explicit.is_some() {
+                    explicit
+                } else {
+                    state_tts
+                        .voice_manager
+                        .resolve_tts_override(None)
+                        .await
+                        .unwrap_or(None)
+                }
+            };
 
             let Some(pcm_tx) = pb_tts.start_pcm_stream(tts.sample_rate(), "cosyvoice_reply") else {
                 return Ok(());
@@ -691,7 +1115,10 @@ fn spawn_ai_turn_task(
                     }
                 }
             };
-            let (_, synth_res) = tokio::join!(forward_fut, tts.synthesize_stream(fwd_rx, pcm_tx));
+            let (_, synth_res) = tokio::join!(
+                forward_fut,
+                tts.synthesize_stream_with_voice(fwd_rx, pcm_tx, voice_override)
+            );
             synth_res
         };
 
@@ -803,6 +1230,11 @@ fn spawn_speak_task(
     speaker: String,
     trigger: &'static str,
     text: String,
+    voice_query: Option<String>,
+    chat_feedback: Option<(
+        ChatReplyTarget,
+        mpsc::UnboundedSender<(ChatReplyTarget, String)>,
+    )>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let Some(tts) = &ai.tts else {
@@ -818,13 +1250,67 @@ fn spawn_speak_task(
             return;
         };
 
+        let voice_override = if let Some(ref query) = voice_query {
+            let clean = query.trim();
+            if crate::voice::is_reserved_default_name(clean) {
+                None
+            } else {
+                match ai.state.voice_manager.resolve_voice(clean).await {
+                    Ok(Some(v)) => Some(TtsVoiceOverride {
+                        model: Some(v.target_model),
+                        voice: Some(v.voice_id),
+                    }),
+                    Ok(None) => {
+                        let msg = format!("未找到已复刻的音色「{clean}」");
+                        if let Some((target, tx)) = chat_feedback {
+                            let _ = tx.send((target, format!("❌ {msg}")));
+                        }
+                        ai.state.push_turn(
+                            speaker,
+                            trigger,
+                            text.clone(),
+                            String::new(),
+                            Vec::new(),
+                            Some(msg),
+                        );
+                        ai.state.set_activity(AgentActivity::Idle);
+                        return;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if let Some((target, tx)) = chat_feedback {
+                            let _ = tx.send((target, format!("❌ {msg}")));
+                        }
+                        ai.state.push_turn(
+                            speaker,
+                            trigger,
+                            text.clone(),
+                            String::new(),
+                            Vec::new(),
+                            Some(msg),
+                        );
+                        ai.state.set_activity(AgentActivity::Idle);
+                        return;
+                    }
+                }
+            }
+        } else {
+            ai.state
+                .voice_manager
+                .resolve_tts_override(None)
+                .await
+                .unwrap_or(None)
+        };
+
         ai.state.set_activity(AgentActivity::Speaking);
         let Some(pcm_tx) = playback.start_pcm_stream(tts.sample_rate(), trigger) else {
             ai.state.set_activity(AgentActivity::Idle);
             return;
         };
 
-        let res = tts.synthesize_text(&text, pcm_tx).await;
+        let res = tts
+            .synthesize_text_with_voice(&text, pcm_tx, voice_override)
+            .await;
         let err_str = res.err().map(|e| {
             tracing::warn!(error = %e, trigger, "TTS speak failed");
             e.to_string()

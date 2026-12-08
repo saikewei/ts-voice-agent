@@ -1,0 +1,293 @@
+use tsclientlib::{ClientId, MessageTarget};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatCommand {
+    Clone {
+        target: Option<String>,
+        alias: Option<String>,
+    },
+    ListVoices,
+    UseVoice {
+        target: Option<String>,
+    },
+    Say {
+        voice: Option<String>,
+        text: String,
+    },
+    SayAs {
+        voice: Option<String>,
+        text: Option<String>,
+    },
+    DeleteVoice {
+        target: Option<String>,
+    },
+    StopPlayback,
+    ClearContext,
+    Help,
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatReplyTarget {
+    Channel,
+    Private(ClientId),
+}
+
+impl ChatReplyTarget {
+    pub fn from_message_target(target: MessageTarget, invoker_id: ClientId) -> Option<Self> {
+        match target {
+            MessageTarget::Channel => Some(Self::Channel),
+            MessageTarget::Client(_) => Some(Self::Private(invoker_id)),
+            MessageTarget::Server | MessageTarget::Poke(_) => None,
+        }
+    }
+}
+
+/// Parse TS3 chat messages prefixed with `!`, full-width `!`, or `/`.
+pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
+    let trimmed = raw.trim();
+    let (prefix_char, rest) = if let Some(r) = trimmed.strip_prefix('!') {
+        ('!', r)
+    } else if let Some(r) = trimmed.strip_prefix('！') {
+        ('!', r)
+    } else {
+        let r = trimmed.strip_prefix('/')?;
+        // Ignore filesystem paths or multi-slash URLs like "/usr/bin" or "//..."
+        if r.starts_with('/') || r.contains('/') {
+            return None;
+        }
+        ('/', r)
+    };
+
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (cmd_raw, tail) = split_first_token(rest);
+    if cmd_raw.is_empty() {
+        return None;
+    }
+    let cmd_lower = cmd_raw.to_ascii_lowercase();
+
+    match cmd_lower.as_str() {
+        "clone" | "复刻" | "克隆" => {
+            let args = split_args(tail);
+            let target = args.first().cloned();
+            let alias = args.get(1).cloned();
+            Some(ChatCommand::Clone { target, alias })
+        }
+        "voices" | "voice" | "音色" | "声音" => Some(ChatCommand::ListVoices),
+        "use" | "switch" | "切换" => {
+            let args = split_args(tail);
+            Some(ChatCommand::UseVoice {
+                target: args.into_iter().next(),
+            })
+        }
+        "say" | "说话" => {
+            let text_trimmed = tail.trim();
+            if text_trimmed.is_empty() {
+                return Some(ChatCommand::Say {
+                    voice: None,
+                    text: String::new(),
+                });
+            }
+            if let Some(after_at) = text_trimmed.strip_prefix('@') {
+                let (voice_tok, msg_tail) = split_first_token(after_at);
+                let msg = msg_tail.trim();
+                if !voice_tok.is_empty() && !msg.is_empty() {
+                    return Some(ChatCommand::Say {
+                        voice: Some(voice_tok.to_string()),
+                        text: msg.to_string(),
+                    });
+                }
+            }
+            Some(ChatCommand::Say {
+                voice: None,
+                text: text_trimmed.to_string(),
+            })
+        }
+        "sayas" | "用说" => {
+            let (voice_raw, msg_tail) = split_first_quoted_or_token(tail.trim());
+            let voice = if voice_raw.is_empty() {
+                None
+            } else {
+                Some(voice_raw)
+            };
+            let msg = msg_tail.trim();
+            let text = if msg.is_empty() {
+                None
+            } else {
+                Some(msg.to_string())
+            };
+            Some(ChatCommand::SayAs { voice, text })
+        }
+        "delvoice" | "deletevoice" | "删除音色" => {
+            let args = split_args(tail);
+            Some(ChatCommand::DeleteVoice {
+                target: args.into_iter().next(),
+            })
+        }
+        "stop" | "闭嘴" | "停止" => Some(ChatCommand::StopPlayback),
+        "clear" | "清空" | "重置" => Some(ChatCommand::ClearContext),
+        "help" | "帮助" | "指令" => Some(ChatCommand::Help),
+        _ => {
+            // Only emit Unknown for explicit `!` commands or short alphabetic `/` commands.
+            if prefix_char == '!'
+                || cmd_raw
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() && cmd_raw.len() <= 16)
+            {
+                Some(ChatCommand::Unknown(cmd_raw.to_string()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn help_text() -> &'static str {
+    "🤖 语音助手聊天指令：\n\
+     • !clone [成员昵称] [音色别名]  — 复刻自己或指定成员最近说的话（至少 3 秒，示例：!clone 或 !clone 张三 老张）\n\
+     • !voices  — 查看已保存的音色和当前缓存语音\n\
+     • !use <音色名|default>  — 切换默认回复音色（!use default 恢复小爱同学原声）\n\
+     • !say <文本>  — 用当前音色朗读文本（支持 !say @音色名 文本 临时指定）\n\
+     • !sayas <音色名> <文本>  — 用指定音色朗读一句\n\
+     • !delvoice <音色名>  — 删除已复刻的音色\n\
+     • !stop  — 立即打断当前说话\n\
+     • !clear — 清空对话上下文"
+}
+
+fn split_first_token(input: &str) -> (&str, &str) {
+    let s = input.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        None => (s, ""),
+    }
+}
+
+fn split_first_quoted_or_token(input: &str) -> (String, &str) {
+    let s = input.trim_start();
+    if let Some(first) = s.chars().next() {
+        if first == '"' || first == '\'' {
+            let rest = &s[first.len_utf8()..];
+            if let Some(end_idx) = rest.find(first) {
+                return (
+                    rest[..end_idx].to_string(),
+                    rest[end_idx + first.len_utf8()..].trim_start(),
+                );
+            }
+        }
+    }
+    let (tok, tail) = split_first_token(s);
+    (tok.to_string(), tail)
+}
+
+fn split_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in input.trim().chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_voice_clone_and_control_commands() {
+        assert_eq!(parse_chat_command("hello everyone"), None);
+        assert_eq!(parse_chat_command("/usr/local/bin"), None);
+        assert_eq!(parse_chat_command("//comment"), None);
+
+        assert_eq!(
+            parse_chat_command("!clone"),
+            Some(ChatCommand::Clone {
+                target: None,
+                alias: None
+            })
+        );
+        assert_eq!(
+            parse_chat_command("！clone 张三 老张"),
+            Some(ChatCommand::Clone {
+                target: Some("张三".to_string()),
+                alias: Some("老张".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command(r#"/clone "User One" 机器人一号"#),
+            Some(ChatCommand::Clone {
+                target: Some("User One".to_string()),
+                alias: Some("机器人一号".to_string()),
+            })
+        );
+        assert_eq!(parse_chat_command("!voices"), Some(ChatCommand::ListVoices));
+        assert_eq!(
+            parse_chat_command("!use default"),
+            Some(ChatCommand::UseVoice {
+                target: Some("default".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("!say 你好 世界"),
+            Some(ChatCommand::Say {
+                voice: None,
+                text: "你好 世界".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("!say @张三 大家晚上好"),
+            Some(ChatCommand::Say {
+                voice: Some("张三".to_string()),
+                text: "大家晚上好".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_chat_command(r#"!sayas "User One" 测试一下"#),
+            Some(ChatCommand::SayAs {
+                voice: Some("User One".to_string()),
+                text: Some("测试一下".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("/delvoice 老张"),
+            Some(ChatCommand::DeleteVoice {
+                target: Some("老张".to_string()),
+            })
+        );
+        assert_eq!(parse_chat_command("!stop"), Some(ChatCommand::StopPlayback));
+        assert_eq!(
+            parse_chat_command("/clear"),
+            Some(ChatCommand::ClearContext)
+        );
+        assert_eq!(parse_chat_command("!help"), Some(ChatCommand::Help));
+        assert_eq!(
+            parse_chat_command("!bogus"),
+            Some(ChatCommand::Unknown("bogus".to_string()))
+        );
+    }
+}

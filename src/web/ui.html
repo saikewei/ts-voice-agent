@@ -496,6 +496,7 @@
     input[type="text"],
     input[type="password"],
     input[type="number"],
+    select,
     textarea {
       width: 100%;
       background: rgba(7, 10, 16, 0.72);
@@ -508,7 +509,7 @@
       outline: none;
       transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    input:focus, textarea:focus {
+    input:focus, select:focus, textarea:focus {
       border-color: rgba(56, 189, 248, 0.6);
       box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
     }
@@ -1060,6 +1061,12 @@
 
             <!-- Panel: Direct Speak -->
             <form id="form-speak" class="hidden">
+              <div class="field-row" style="margin-bottom: 8px;">
+                <select id="speak-voice" class="input-inline" style="max-width: 260px;" aria-label="播报音色">
+                  <option value="">跟随当前默认音色</option>
+                  <option value="default">系统原声 (default)</option>
+                </select>
+              </div>
               <textarea id="speak-text" placeholder="输入要在 TeamSpeak 频道中直接合成播报的文本（跳过 AI 生成）..."></textarea>
               <div class="field-row" style="justify-content: space-between; margin-top: 8px;">
                 <label class="checkbox-label">
@@ -1144,6 +1151,45 @@
           </div>
           <div class="card-body">
             <div id="switch-list" class="switch-list"></div>
+          </div>
+        </section>
+
+        <!-- Voice Cloning & Library Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" x2="12" y1="19" y2="22" />
+              </svg>
+              声音复刻与音色库
+            </h2>
+            <div class="field-row">
+              <span id="voice-active-badge" class="chip accent">系统原声</span>
+              <button id="btn-voice-default" type="button" class="btn btn-sm">恢复原声</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <form id="form-voice-clone" style="display: flex; flex-direction: column; gap: 8px;">
+              <div class="field-row">
+                <select id="clone-speaker" class="input-inline" aria-label="选择频道说话人录音缓存">
+                  <option value="">等待频道成员说话（需满 3 秒）...</option>
+                </select>
+                <input id="clone-alias" class="input-inline" type="text" placeholder="音色别名（可选）" style="max-width: 150px;" />
+                <button id="btn-voice-clone" type="submit" class="btn btn-primary btn-sm">一键复刻</button>
+              </div>
+              <div style="font-size: 11.5px; color: var(--text-dim);">
+                模型：<span id="voice-clone-model" class="mono">cosyvoice-v3-flash</span> · 聊天命令：<span class="mono">!clone</span> / <span class="mono">!voices</span> / <span class="mono">!use</span> / <span class="mono">!say</span>
+              </div>
+            </form>
+            <div id="voice-pending-box" class="summary-callout hidden">
+              <div class="summary-callout-title">异步部署中</div>
+              <div id="voice-pending-text" class="mono"></div>
+            </div>
+            <div id="voice-list" class="rem-list">
+              <div class="empty-state">暂无已复刻的音色</div>
+            </div>
           </div>
         </section>
 
@@ -1240,6 +1286,7 @@
         { key: "chime_on_wake", label: "唤醒提示音", desc: "检测到唤醒词时播放提示音" },
         { key: "chime_on_whisper", label: "私聊提示音", desc: "收到私聊消息触发时播放提示音" },
         { key: "llm_enable_search", label: "AI 联网搜索", desc: "允许大模型检索实时天气与网络资讯" },
+        { key: "voice_clone_enabled", label: "声音复刻缓存", desc: "本地内存滚动保留最近 15 秒语音以便成员 !clone 复刻" },
         { key: "echo_mode", label: "本地回声测试", desc: "调试模式：录音后直接复读播放而不走 AI", warn: true }
       ];
 
@@ -1255,6 +1302,7 @@
         whisper: { text: "频道私聊", cls: "green" },
         web_ask: { text: "控制台对话", cls: "accent" },
         web_speak: { text: "直接播报", cls: "" },
+        chat_say: { text: "聊天播报", cls: "green" },
         reminder: { text: "定时提醒", cls: "amber" }
       };
 
@@ -1262,6 +1310,7 @@
         switches: {},
         lastTurnsJson: "",
         lastRemindersJson: "",
+        lastVoicesJson: "",
         lastMembersJson: "",
         keywordsLoaded: false,
         pollTimer: null
@@ -1741,17 +1790,190 @@
 
       async function refreshAll() {
         try {
-          const [statusData, remData] = await Promise.all([
+          const [statusData, remData, voicesData] = await Promise.all([
             apiFetch("/api/status"),
-            apiFetch("/api/reminders")
+            apiFetch("/api/reminders"),
+            apiFetch("/api/voices")
           ]);
           renderStatus(statusData);
           renderReminders(remData);
+          renderVoices(voicesData);
           if (!state.keywordsLoaded) {
             loadKeywords(false);
           }
         } catch {
           // Handled via auth banner / offline pill on status failure
+        }
+      }
+
+      function renderVoices(data) {
+        if (!data) return;
+        const json = JSON.stringify(data);
+        if (json === state.lastVoicesJson) return;
+        state.lastVoicesJson = json;
+
+        const activeAlias = data.active_alias || "";
+        const voices = Array.isArray(data.voices) ? data.voices : [];
+        const buffered = Array.isArray(data.buffered_speakers) ? data.buffered_speakers : [];
+        const pending = Array.isArray(data.pending_clones) ? data.pending_clones : [];
+
+        $("voice-clone-model").textContent = data.clone_model || "cosyvoice-v3-flash";
+        const badge = $("voice-active-badge");
+        badge.textContent = activeAlias ? "当前：" + activeAlias : "原声：" + (data.default_voice || "default");
+        badge.className = "chip " + (activeAlias ? "green" : "accent");
+        $("btn-voice-default").disabled = !activeAlias;
+
+        // Update buffered speaker selector while preserving current user selection.
+        const cloneSelect = $("clone-speaker");
+        const prevCloneVal = cloneSelect.value;
+        cloneSelect.textContent = "";
+        if (buffered.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "等待频道成员说话（需满 3 秒）...";
+          cloneSelect.appendChild(opt);
+        } else {
+          for (const b of buffered) {
+            const opt = document.createElement("option");
+            opt.value = String(b.client_id);
+            const secs = Number(b.duration_secs || 0).toFixed(1);
+            opt.textContent = b.nickname + "（已缓存 " + secs + "s" + (Number(b.duration_secs) < 3.0 ? "，未满3秒" : "") + "）";
+            cloneSelect.appendChild(opt);
+          }
+          if ([...cloneSelect.options].some((o) => o.value === prevCloneVal)) {
+            cloneSelect.value = prevCloneVal;
+          }
+        }
+
+        // Update direct speak voice selector while preserving selection.
+        const speakSelect = $("speak-voice");
+        const prevSpeakVal = speakSelect.value;
+        speakSelect.textContent = "";
+        const optFollow = document.createElement("option");
+        optFollow.value = "";
+        optFollow.textContent = activeAlias
+          ? "跟随当前默认音色（" + activeAlias + "）"
+          : "跟随当前默认音色（系统原声）";
+        speakSelect.appendChild(optFollow);
+
+        const optDef = document.createElement("option");
+        optDef.value = "default";
+        optDef.textContent = "系统原声 (" + (data.default_voice || "default") + ")";
+        speakSelect.appendChild(optDef);
+
+        for (const v of voices) {
+          const opt = document.createElement("option");
+          opt.value = v.alias;
+          opt.textContent = v.alias + "（来自 " + v.source_nickname + "）";
+          speakSelect.appendChild(opt);
+        }
+        if ([...speakSelect.options].some((o) => o.value === prevSpeakVal)) {
+          speakSelect.value = prevSpeakVal;
+        }
+
+        // Pending clones box
+        const pendingBox = $("voice-pending-box");
+        if (pending.length > 0) {
+          pendingBox.classList.remove("hidden");
+          $("voice-pending-text").textContent = pending
+            .map((p) => p.alias + " <- " + p.source_nickname + " [" + p.status + " " + p.elapsed_secs + "s]")
+            .join("\n");
+        } else {
+          pendingBox.classList.add("hidden");
+          $("voice-pending-text").textContent = "";
+        }
+
+        // Saved voice library list
+        const list = $("voice-list");
+        list.textContent = "";
+        if (voices.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "暂无已保存音色；让频道成员说话 3 秒以上后点击一键复刻或发送 !clone";
+          list.appendChild(empty);
+          return;
+        }
+
+        for (const v of voices) {
+          const row = document.createElement("div");
+          row.className = "rem-item";
+
+          const main = document.createElement("div");
+          main.className = "rem-main";
+
+          const title = document.createElement("div");
+          title.className = "rem-content";
+          title.style.display = "flex";
+          title.style.alignItems = "center";
+          title.style.gap = "6px";
+          title.textContent = v.alias;
+          if (v.alias === activeAlias) {
+            const curChip = document.createElement("span");
+            curChip.className = "chip green";
+            curChip.textContent = "当前使用";
+            title.appendChild(curChip);
+          }
+
+          const meta = document.createElement("div");
+          meta.className = "rem-meta mono";
+          meta.textContent =
+            "来自 " + (v.source_nickname || "—") +
+            " · " + (v.target_model || "cosyvoice-v3-flash") +
+            " · " + (v.created_at_cst || "");
+
+          main.appendChild(title);
+          main.appendChild(meta);
+
+          const actions = document.createElement("div");
+          actions.className = "field-row";
+
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "btn btn-sm";
+          useBtn.textContent = v.alias === activeAlias ? "使用中" : "设为当前";
+          useBtn.disabled = v.alias === activeAlias;
+          useBtn.addEventListener("click", () => activateVoice(v.alias, useBtn));
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-sm btn-danger";
+          delBtn.textContent = "删除";
+          delBtn.addEventListener("click", () => deleteVoiceByAlias(v.alias, delBtn));
+
+          actions.appendChild(useBtn);
+          actions.appendChild(delBtn);
+          row.appendChild(main);
+          row.appendChild(actions);
+          list.appendChild(row);
+        }
+      }
+
+      async function activateVoice(alias, btn) {
+        if (btn) btn.disabled = true;
+        try {
+          await apiFetch("/api/voices/active", {
+            method: "POST",
+            body: JSON.stringify({ alias })
+          });
+          toast(alias ? "已切换音色为「" + alias + "」" : "已恢复系统默认原声");
+          state.lastVoicesJson = "";
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      async function deleteVoiceByAlias(alias, btn) {
+        if (btn) btn.disabled = true;
+        try {
+          await apiFetch("/api/voices/" + encodeURIComponent(alias), { method: "DELETE" });
+          toast("已删除音色「" + alias + "」");
+          state.lastVoicesJson = "";
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+          if (btn) btn.disabled = false;
         }
       }
 
@@ -1837,7 +2059,8 @@
             method: "POST",
             body: JSON.stringify({
               text,
-              send_channel_message: $("speak-send-chat").checked
+              send_channel_message: $("speak-send-chat").checked,
+              voice: $("speak-voice").value || null
             })
           });
           $("speak-text").value = "";
@@ -1910,6 +2133,36 @@
           $("rem-delay").value = "";
           $("rem-due-at").value = "";
           toast("定时提醒已创建");
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("btn-voice-default").addEventListener("click", () => activateVoice(null, $("btn-voice-default")));
+
+      $("form-voice-clone").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const cidRaw = $("clone-speaker").value;
+        if (!cidRaw) {
+          toast("请先等待频道成员说满 3 秒以捕获声音样本", "err");
+          return;
+        }
+        const alias = $("clone-alias").value.trim();
+        const btn = $("btn-voice-clone");
+        btn.disabled = true;
+        try {
+          const payload = { client_id: Number(cidRaw), auto_activate: true };
+          if (alias) payload.alias = alias;
+          const res = await apiFetch("/api/voices/clone", {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          $("clone-alias").value = "";
+          toast("已提交「" + (res.alias || "新音色") + "」复刻，部署完成后自动生效");
+          state.lastVoicesJson = "";
           await refreshAll();
         } catch (err) {
           toast(err.message, "err");

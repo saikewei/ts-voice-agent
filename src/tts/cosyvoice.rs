@@ -8,7 +8,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
-use super::TtsProvider;
+use super::{TtsProvider, TtsVoiceOverride};
 use crate::config::Config;
 
 /// DashScope CosyVoice full-duplex streaming WebSocket TTS provider.
@@ -40,7 +40,21 @@ impl CosyVoiceTts {
         })
     }
 
-    fn build_run_task_json(&self, task_id: &str) -> Value {
+    fn build_run_task_json(
+        &self,
+        task_id: &str,
+        voice_override: Option<&TtsVoiceOverride>,
+    ) -> Value {
+        let model = voice_override
+            .and_then(|o| o.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.model);
+        let voice = voice_override
+            .and_then(|o| o.voice.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.voice);
         json!({
             "header": {
                 "action": "run-task",
@@ -51,10 +65,10 @@ impl CosyVoiceTts {
                 "task_group": "audio",
                 "task": "tts",
                 "function": "SpeechSynthesizer",
-                "model": self.model,
+                "model": model,
                 "parameters": {
                     "text_type": "PlainText",
-                    "voice": self.voice,
+                    "voice": voice,
                     "format": "pcm",
                     "sample_rate": self.sample_rate,
                     "volume": self.volume,
@@ -104,8 +118,18 @@ impl TtsProvider for CosyVoiceTts {
 
     async fn synthesize_stream(
         &self,
+        text_rx: mpsc::UnboundedReceiver<String>,
+        pcm_tx: mpsc::Sender<Vec<i16>>,
+    ) -> Result<()> {
+        self.synthesize_stream_with_voice(text_rx, pcm_tx, None)
+            .await
+    }
+
+    async fn synthesize_stream_with_voice(
+        &self,
         mut text_rx: mpsc::UnboundedReceiver<String>,
         pcm_tx: mpsc::Sender<Vec<i16>>,
+        voice_override: Option<TtsVoiceOverride>,
     ) -> Result<()> {
         let mut request = self
             .ws_url
@@ -125,7 +149,9 @@ impl TtsProvider for CosyVoiceTts {
         let (mut write, mut read) = ws_stream.split();
 
         let task_id = Uuid::new_v4().to_string();
-        let run_msg = self.build_run_task_json(&task_id).to_string();
+        let run_msg = self
+            .build_run_task_json(&task_id, voice_override.as_ref())
+            .to_string();
         write
             .send(Message::Text(run_msg.into()))
             .await
@@ -278,10 +304,23 @@ mod tests {
         cfg.dashscope_api_key = Some("test-key".to_string());
         let tts = CosyVoiceTts::new(&cfg).unwrap();
 
-        let run = tts.build_run_task_json("tid-1");
+        let run = tts.build_run_task_json("tid-1", None);
         assert_eq!(run["header"]["action"], "run-task");
+        assert_eq!(run["payload"]["model"], "cosyvoice-v2");
+        assert_eq!(run["payload"]["parameters"]["voice"], "longxiaochun_v2");
         assert_eq!(run["payload"]["parameters"]["format"], "pcm");
         assert_eq!(run["payload"]["parameters"]["sample_rate"], 48000);
+
+        let override_cfg = TtsVoiceOverride {
+            model: Some("cosyvoice-v3-flash".to_string()),
+            voice: Some("cosyvoice-v3-flash-alice-123".to_string()),
+        };
+        let run_override = tts.build_run_task_json("tid-2", Some(&override_cfg));
+        assert_eq!(run_override["payload"]["model"], "cosyvoice-v3-flash");
+        assert_eq!(
+            run_override["payload"]["parameters"]["voice"],
+            "cosyvoice-v3-flash-alice-123"
+        );
 
         let cont = CosyVoiceTts::build_continue_task_json("tid-1", "你好");
         assert_eq!(cont["payload"]["input"]["text"], "你好");

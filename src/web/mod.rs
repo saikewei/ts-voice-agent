@@ -18,8 +18,10 @@ use tokio::task::JoinHandle;
 use crate::llm::ContextSnapshot;
 use crate::reminder::{beijing_now, parse_due_time_cst};
 use crate::state::{
-    AppState, ConnectionSnapshot, ControlCommand, SwitchesPatch, SwitchesSnapshot, TurnRecord,
+    AppState, ChannelClientInfo, ConnectionSnapshot, ControlCommand, SwitchesPatch,
+    SwitchesSnapshot, TurnRecord,
 };
+use crate::voice::resolve_channel_client;
 
 #[derive(Clone)]
 struct WebState {
@@ -42,6 +44,10 @@ pub fn build_router(app: AppState, token: Option<String>) -> Router {
         .route("/reminders", get(list_reminders).post(create_reminder))
         .route("/reminders/{id}", delete(delete_reminder))
         .route("/keywords", get(get_keywords).put(put_keywords))
+        .route("/voices", get(list_voices))
+        .route("/voices/clone", post(clone_voice))
+        .route("/voices/active", post(set_active_voice))
+        .route("/voices/{alias}", delete(delete_voice))
         .route_layer(middleware::from_fn_with_state(
             web_state.clone(),
             require_bearer_token,
@@ -115,6 +121,7 @@ async fn index_html() -> Html<&'static str> {
 #[derive(Serialize)]
 struct StatusResponse {
     connection: ConnectionSnapshot,
+    channel_clients: Vec<ChannelClientInfo>,
     uptime_secs: u64,
     active_decoders: usize,
     rss_kb: Option<u64>,
@@ -124,6 +131,7 @@ struct StatusResponse {
     tts_configured: bool,
     tts_model: String,
     tts_voice: String,
+    voice_clone_model: String,
     switches: SwitchesSnapshot,
     context: ContextSnapshot,
     recent_turns: Vec<TurnRecord>,
@@ -133,6 +141,7 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
     let app = &state.app;
     Json(StatusResponse {
         connection: app.connection_snapshot(),
+        channel_clients: app.channel_clients(),
         uptime_secs: app.started_at.elapsed().as_secs(),
         active_decoders: app.active_decoders.load(Ordering::Relaxed),
         rss_kb: read_process_rss_kb(),
@@ -142,6 +151,7 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
         tts_configured: app.tts_configured,
         tts_model: app.tts_model.clone(),
         tts_voice: app.tts_voice.clone(),
+        voice_clone_model: app.voice_manager.clone_model.clone(),
         switches: app.switches.snapshot(),
         context: app.context_snapshot(),
         recent_turns: app.recent_turns(),
@@ -173,6 +183,7 @@ struct SpeakRequest {
     text: String,
     #[serde(default)]
     send_channel_message: bool,
+    voice: Option<String>,
 }
 
 async fn post_speak(
@@ -183,12 +194,19 @@ async fn post_speak(
     if text.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "text must not be empty");
     }
+    let voice = req
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     if let Err(err) = state
         .app
         .control_tx
         .send(ControlCommand::SpeakText {
             text,
             send_channel_message: req.send_channel_message,
+            voice,
         })
         .await
     {
@@ -370,6 +388,151 @@ async fn put_keywords(
         .into_response()
 }
 
+async fn list_voices(State(state): State<WebState>) -> impl IntoResponse {
+    match state.app.voice_manager.list_snapshot().await {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct CloneVoiceRequest {
+    client_id: Option<u16>,
+    source_nickname: Option<String>,
+    alias: Option<String>,
+    auto_activate: Option<bool>,
+}
+
+async fn clone_voice(
+    State(state): State<WebState>,
+    Json(req): Json<CloneVoiceRequest>,
+) -> impl IntoResponse {
+    let clients = state.app.channel_clients();
+    let buffered = state.app.voice_manager.bank.list_buffered();
+
+    let resolved = if let Some(cid) = req.client_id {
+        let hint = clients
+            .iter()
+            .find(|c| c.client_id == cid)
+            .map(|c| c.nickname.clone())
+            .or_else(|| {
+                buffered
+                    .iter()
+                    .find(|b| b.client_id == cid)
+                    .map(|b| b.nickname.clone())
+            });
+        Ok((cid, hint))
+    } else if let Some(name) = req
+        .source_nickname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Search channel clients first, then buffered speakers as fallback.
+        if let Ok(c) = resolve_channel_client(&clients, name) {
+            Ok((c.client_id, Some(c.nickname.clone())))
+        } else {
+            let as_clients: Vec<ChannelClientInfo> = buffered
+                .iter()
+                .map(|b| ChannelClientInfo {
+                    client_id: b.client_id,
+                    nickname: b.nickname.clone(),
+                })
+                .collect();
+            resolve_channel_client(&as_clients, name)
+                .map(|c| (c.client_id, Some(c.nickname.clone())))
+        }
+    } else {
+        Err(anyhow::anyhow!(
+            "client_id or source_nickname is required to select a speaker"
+        ))
+    };
+
+    let (client_id, source_hint) = match resolved {
+        Ok(pair) => pair,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let auto_activate = req.auto_activate.unwrap_or(true);
+    match state
+        .app
+        .voice_manager
+        .start_clone_from_buffer(
+            client_id,
+            source_hint.as_deref(),
+            req.alias.as_deref(),
+            "控制台",
+            auto_activate,
+            None,
+        )
+        .await
+    {
+        Ok(res) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "ok": true,
+                "status": "deploying",
+                "alias": res.alias,
+                "voice_id": res.voice_id,
+                "source_nickname": res.source_nickname,
+                "duration_secs": res.duration_secs,
+                "model": state.app.voice_manager.clone_model,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetActiveVoiceRequest {
+    alias: Option<String>,
+}
+
+async fn set_active_voice(
+    State(state): State<WebState>,
+    Json(req): Json<SetActiveVoiceRequest>,
+) -> impl IntoResponse {
+    let target = req.alias.as_deref().unwrap_or("default");
+    match state.app.voice_manager.switch_active(target).await {
+        Ok(Some(v)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "active_alias": v.alias,
+                "voice": v,
+            })),
+        )
+            .into_response(),
+        Ok(None) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "active_alias": serde_json::Value::Null,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, err.to_string()),
+    }
+}
+
+async fn delete_voice(
+    State(state): State<WebState>,
+    AxumPath(alias): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.app.voice_manager.delete_voice(&alias).await {
+        Ok(removed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "deleted": removed,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::NOT_FOUND, err.to_string()),
+    }
+}
+
 fn validate_keywords_content(content: &str, tokens_path: &Path) -> Result<usize> {
     let vocab = if tokens_path.is_file() {
         let raw = fs::read_to_string(tokens_path)?;
@@ -486,18 +649,30 @@ mod tests {
     use crate::config::Config;
     use crate::reminder::MemoryReminderStore;
     use crate::state::RuntimeSwitches;
+    use crate::voice::{ClonedVoice, MemoryVoiceStore, RollingSpeechBank, VoiceManager};
 
     fn test_app_state(kw_path: std::path::PathBuf) -> AppState {
         let mut cfg = Config::for_tests();
         cfg.kws_keywords_path = kw_path;
         let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
         let reminders = Arc::new(MemoryReminderStore::default());
+        let switches = Arc::new(RuntimeSwitches::from_config(&cfg));
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::clone(&switches),
+            )
+            .unwrap(),
+        );
         AppState::new(
             &cfg,
             "test-uid".to_string(),
-            Arc::new(RuntimeSwitches::from_config(&cfg)),
+            switches,
             Arc::new(AtomicUsize::new(0)),
             reminders,
+            voice_manager,
             true,
             true,
             ctrl_tx,
@@ -610,6 +785,7 @@ mod tests {
 
         // Clear context -> 200
         let clear_resp = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -622,7 +798,71 @@ mod tests {
             .unwrap();
         assert_eq!(clear_resp.status(), StatusCode::OK);
 
+        // Voices list -> 200
+        let voices_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voices")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(voices_resp.status(), StatusCode::OK);
+
         let _ = fs::remove_dir_all(kw_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn voice_endpoints_manage_active_and_delete() {
+        let kw_path = std::env::temp_dir().join(format!(
+            "ts_voice_web_voices_{}/keywords.txt",
+            std::process::id()
+        ));
+        let app_state = test_app_state(kw_path);
+        app_state
+            .voice_manager
+            .store
+            .upsert(ClonedVoice {
+                alias: "老王".to_string(),
+                voice_id: "cosyvoice-v3-flash-v1-test".to_string(),
+                target_model: "cosyvoice-v3-flash".to_string(),
+                source_nickname: "LaoWang".to_string(),
+                created_by: "Tester".to_string(),
+                created_at_unix: 1_700_000_000,
+                created_at_cst: "2023-11-15 06:13:20".to_string(),
+            })
+            .await
+            .unwrap();
+
+        let router = build_router(app_state, None);
+
+        let act_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voices/active")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"alias":"老王"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(act_resp.status(), StatusCode::OK);
+
+        let del_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/voices/%E8%80%81%E7%8E%8B")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
     }
 
     #[test]

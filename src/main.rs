@@ -7,6 +7,7 @@ mod smoke;
 mod state;
 mod ts3;
 mod tts;
+mod voice;
 mod web;
 
 use std::path::PathBuf;

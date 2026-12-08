@@ -15,6 +15,7 @@ use super::kws::{KwsEngine, VadEngine, KWS_TAIL_PADDING_SAMPLES};
 use super::{DECODE_SAMPLE_RATE, FRAME_SAMPLES_16K};
 use crate::config::Config;
 use crate::state::RuntimeSwitches;
+use crate::voice::RollingSpeechBank;
 
 const MAX_PLC_FRAMES: usize = 2;
 const LATE_PACKET_WINDOW: u16 = 50;
@@ -80,6 +81,7 @@ impl PerceptionHandle {
         switches: Arc<RuntimeSwitches>,
         active_decoders: Arc<AtomicUsize>,
         playback_is_playing: Arc<AtomicBool>,
+        rolling_bank: Arc<RollingSpeechBank>,
     ) -> Result<(Self, tokio_mpsc::UnboundedReceiver<PerceptionEvent>)> {
         let kws = Some(KwsEngine::load(cfg)?);
         let vad = VadEngine::load(cfg)?;
@@ -98,6 +100,7 @@ impl PerceptionHandle {
                     kws,
                     vad,
                     playback_is_playing,
+                    rolling_bank,
                     in_rx,
                     out_tx,
                 );
@@ -187,6 +190,7 @@ struct WorkerState {
     kws: Option<KwsEngine>,
     vad: VadEngine,
     playback_is_playing: Arc<AtomicBool>,
+    rolling_bank: Arc<RollingSpeechBank>,
     slots: HashMap<ClientId, SpeakerSlot>,
     recording: Option<RecordingSession>,
     last_reload_check: Instant,
@@ -203,6 +207,7 @@ fn run_worker(
     kws: Option<KwsEngine>,
     vad: VadEngine,
     playback_is_playing: Arc<AtomicBool>,
+    rolling_bank: Arc<RollingSpeechBank>,
     in_rx: std_mpsc::Receiver<PerceptionInput>,
     out_tx: tokio_mpsc::UnboundedSender<PerceptionEvent>,
 ) {
@@ -213,6 +218,7 @@ fn run_worker(
         kws,
         vad,
         playback_is_playing,
+        rolling_bank,
         slots: HashMap::new(),
         recording: None,
         last_reload_check: Instant::now(),
@@ -235,6 +241,7 @@ fn run_worker(
                 state.active_decoders.store(0, Ordering::Relaxed);
                 state.recording = None;
                 state.vad.reset();
+                state.rolling_bank.clear();
             }
             Ok(PerceptionInput::Packet {
                 client_id,
@@ -369,6 +376,10 @@ impl WorkerState {
 
         if decoded_pcm.is_empty() {
             return;
+        }
+
+        if self.switches.voice_clone_enabled.load(Ordering::Relaxed) {
+            self.rolling_bank.push_pcm(client_id.0, None, &decoded_pcm);
         }
 
         // Convert i16 PCM to normalized [-1.0, 1.0] f32 for sherpa-onnx.

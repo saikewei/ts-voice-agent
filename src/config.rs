@@ -54,6 +54,9 @@ const DEFAULT_REDIS_DB: i64 = 3;
 const DEFAULT_REDIS_KEY_PREFIX: &str = "ts_voice_agent";
 
 const DEFAULT_WEB_LISTEN: &str = "127.0.0.1:8095";
+const DEFAULT_VOICE_CLONE_MODEL: &str = "cosyvoice-v3-flash";
+const DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL: &str =
+    "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization";
 
 /// Runtime configuration loaded from optional TOML file and environment variables.
 #[derive(Clone)]
@@ -117,6 +120,9 @@ pub struct Config {
     pub web_enabled: bool,
     pub web_listen: String,
     pub web_token: Option<String>,
+    pub voice_clone_enabled: bool,
+    pub voice_clone_model: String,
+    pub dashscope_voice_enrollment_url: String,
 }
 
 impl fmt::Debug for Config {
@@ -193,6 +199,12 @@ impl fmt::Debug for Config {
             .field("web_enabled", &self.web_enabled)
             .field("web_listen", &self.web_listen)
             .field("web_token", &self.web_token.as_ref().map(|_| "[REDACTED]"))
+            .field("voice_clone_enabled", &self.voice_clone_enabled)
+            .field("voice_clone_model", &self.voice_clone_model)
+            .field(
+                "dashscope_voice_enrollment_url",
+                &self.dashscope_voice_enrollment_url,
+            )
             .finish()
     }
 }
@@ -259,6 +271,9 @@ struct FileConfig {
     web_enabled: Option<bool>,
     web_listen: Option<String>,
     web_token: Option<String>,
+    voice_clone_enabled: Option<bool>,
+    voice_clone_model: Option<String>,
+    dashscope_voice_enrollment_url: Option<String>,
 }
 
 trait EnvLookup {
@@ -483,6 +498,15 @@ impl Config {
                 .or(file.web_listen)
                 .unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_string()),
             web_token: non_empty_env(env, "TS_WEB_TOKEN").or(file.web_token),
+            voice_clone_enabled: parse_bool_env(env, "TS_VOICE_CLONE_ENABLED")?
+                .or(file.voice_clone_enabled)
+                .unwrap_or(true),
+            voice_clone_model: non_empty_env(env, "TS_VOICE_CLONE_MODEL")
+                .or(file.voice_clone_model)
+                .unwrap_or_else(|| DEFAULT_VOICE_CLONE_MODEL.to_string()),
+            dashscope_voice_enrollment_url: non_empty_env(env, "DASHSCOPE_VOICE_ENROLLMENT_URL")
+                .or(file.dashscope_voice_enrollment_url)
+                .unwrap_or_else(|| DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL.to_string()),
         };
 
         cfg.validate()?;
@@ -565,6 +589,12 @@ impl Config {
                 .web_listen
                 .parse()
                 .with_context(|| format!("invalid TS_WEB_LISTEN address: {}", self.web_listen))?;
+        }
+        if self.voice_clone_model.trim().is_empty() {
+            bail!("TS_VOICE_CLONE_MODEL must not be empty");
+        }
+        if self.dashscope_voice_enrollment_url.trim().is_empty() {
+            bail!("DASHSCOPE_VOICE_ENROLLMENT_URL must not be empty");
         }
         Ok(())
     }

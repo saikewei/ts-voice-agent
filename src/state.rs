@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::config::Config;
 use crate::llm::{ContextSnapshot, SessionContext};
 use crate::reminder::{format_cst, ReminderStore};
+use crate::voice::VoiceManager;
 
 const MAX_RECENT_TURNS: usize = 30;
 
@@ -21,6 +22,7 @@ pub struct RuntimeSwitches {
     pub chime_on_whisper: AtomicBool,
     pub llm_enable_search: AtomicBool,
     pub echo_mode: AtomicBool,
+    pub voice_clone_enabled: AtomicBool,
 }
 
 impl RuntimeSwitches {
@@ -32,6 +34,7 @@ impl RuntimeSwitches {
             chime_on_whisper: AtomicBool::new(cfg.chime_on_whisper),
             llm_enable_search: AtomicBool::new(cfg.llm_enable_search),
             echo_mode: AtomicBool::new(cfg.echo_mode),
+            voice_clone_enabled: AtomicBool::new(cfg.voice_clone_enabled),
         }
     }
 
@@ -43,6 +46,7 @@ impl RuntimeSwitches {
             chime_on_whisper: self.chime_on_whisper.load(Ordering::Relaxed),
             llm_enable_search: self.llm_enable_search.load(Ordering::Relaxed),
             echo_mode: self.echo_mode.load(Ordering::Relaxed),
+            voice_clone_enabled: self.voice_clone_enabled.load(Ordering::Relaxed),
         }
     }
 
@@ -65,6 +69,9 @@ impl RuntimeSwitches {
         if let Some(v) = patch.echo_mode {
             self.echo_mode.store(v, Ordering::Relaxed);
         }
+        if let Some(v) = patch.voice_clone_enabled {
+            self.voice_clone_enabled.store(v, Ordering::Relaxed);
+        }
     }
 }
 
@@ -76,6 +83,7 @@ pub struct SwitchesSnapshot {
     pub chime_on_whisper: bool,
     pub llm_enable_search: bool,
     pub echo_mode: bool,
+    pub voice_clone_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -86,6 +94,7 @@ pub struct SwitchesPatch {
     pub chime_on_whisper: Option<bool>,
     pub llm_enable_search: Option<bool>,
     pub echo_mode: Option<bool>,
+    pub voice_clone_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -119,6 +128,12 @@ pub struct ConnectionSnapshot {
     pub activity: AgentActivity,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelClientInfo {
+    pub client_id: u16,
+    pub nickname: String,
+}
+
 /// Commands dispatched from the Web console into the TS3 coordinator loop.
 #[derive(Debug)]
 pub enum ControlCommand {
@@ -126,6 +141,7 @@ pub enum ControlCommand {
     SpeakText {
         text: String,
         send_channel_message: bool,
+        voice: Option<String>,
     },
     AskText {
         speaker: String,
@@ -142,6 +158,7 @@ pub struct AppState {
     pub switches: Arc<RuntimeSwitches>,
     pub active_decoders: Arc<AtomicUsize>,
     pub reminders: Arc<dyn ReminderStore>,
+    pub voice_manager: Arc<VoiceManager>,
     pub keywords_path: PathBuf,
     pub kws_model_dir: PathBuf,
     pub llm_configured: bool,
@@ -152,6 +169,7 @@ pub struct AppState {
     pub control_tx: mpsc::Sender<ControlCommand>,
     pub context: Arc<Mutex<SessionContext>>,
     conn: Arc<Mutex<ConnectionSnapshot>>,
+    channel_clients: Arc<Mutex<Vec<ChannelClientInfo>>>,
     turns: Arc<Mutex<VecDeque<TurnRecord>>>,
 }
 
@@ -163,6 +181,7 @@ impl AppState {
         switches: Arc<RuntimeSwitches>,
         active_decoders: Arc<AtomicUsize>,
         reminders: Arc<dyn ReminderStore>,
+        voice_manager: Arc<VoiceManager>,
         llm_configured: bool,
         tts_configured: bool,
         control_tx: mpsc::Sender<ControlCommand>,
@@ -172,6 +191,7 @@ impl AppState {
             switches,
             active_decoders,
             reminders,
+            voice_manager,
             keywords_path: cfg.kws_keywords_path.clone(),
             kws_model_dir: cfg.resolved_kws_model_dir(),
             llm_configured,
@@ -194,6 +214,7 @@ impl AppState {
                 members: Vec::new(),
                 activity: AgentActivity::Idle,
             })),
+            channel_clients: Arc::new(Mutex::new(Vec::new())),
             turns: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_TURNS))),
         }
     }
@@ -212,13 +233,31 @@ impl AppState {
         guard.members = members;
         if !connected {
             guard.activity = AgentActivity::Idle;
+            self.channel_clients
+                .lock()
+                .expect("channel clients lock poisoned")
+                .clear();
         }
     }
 
-    pub fn update_members(&self, channel_name: String, members: Vec<String>) {
-        let mut guard = self.conn.lock().expect("conn snapshot lock poisoned");
-        guard.channel_name = channel_name;
-        guard.members = members;
+    pub fn update_channel_clients(&self, channel_name: String, clients: Vec<ChannelClientInfo>) {
+        let members: Vec<String> = clients.iter().map(|c| c.nickname.clone()).collect();
+        {
+            let mut guard = self.conn.lock().expect("conn snapshot lock poisoned");
+            guard.channel_name = channel_name;
+            guard.members = members;
+        }
+        *self
+            .channel_clients
+            .lock()
+            .expect("channel clients lock poisoned") = clients;
+    }
+
+    pub fn channel_clients(&self) -> Vec<ChannelClientInfo> {
+        self.channel_clients
+            .lock()
+            .expect("channel clients lock poisoned")
+            .clone()
     }
 
     pub fn set_activity(&self, activity: AgentActivity) {

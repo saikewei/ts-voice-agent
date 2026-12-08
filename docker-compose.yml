@@ -72,6 +72,9 @@ services:
       DASHSCOPE_TTS_SAMPLE_RATE: ${DASHSCOPE_TTS_SAMPLE_RATE:-48000}
       DASHSCOPE_TTS_VOLUME: ${DASHSCOPE_TTS_VOLUME:-50}
       DASHSCOPE_TTS_RATE: ${DASHSCOPE_TTS_RATE:-1.0}
+      TS_VOICE_CLONE_ENABLED: ${TS_VOICE_CLONE_ENABLED:-true}
+      TS_VOICE_CLONE_MODEL: ${TS_VOICE_CLONE_MODEL:-cosyvoice-v3-flash}
+      DASHSCOPE_VOICE_ENROLLMENT_URL: ${DASHSCOPE_VOICE_ENROLLMENT_URL:-https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization}
       # Reminder store (shares NAS Redis over postgres-main_default)
       TS_REMINDER_STORE: ${TS_REMINDER_STORE:-auto}
       REDIS_HOST: ${REDIS_HOST:-redis_redis-stack-1}

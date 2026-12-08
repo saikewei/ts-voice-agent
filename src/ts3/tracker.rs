@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use tsclientlib::events::Event;
-use tsclientlib::{ChannelId, ClientId};
+use tsclientlib::{ChannelId, ClientId, MessageTarget};
+
+use crate::state::ChannelClientInfo;
 
 /// Snapshot of a client currently visible on the TS3 server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,6 +11,20 @@ pub struct TrackedClient {
     pub id: ClientId,
     pub nickname: String,
     pub channel_id: ChannelId,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingTextMessage {
+    pub target: MessageTarget,
+    pub invoker_id: ClientId,
+    pub invoker_name: String,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
+pub struct TrackedBookUpdates {
+    pub messages: Vec<IncomingTextMessage>,
+    pub left_clients: Vec<u16>,
 }
 
 /// Tracks `ClientId -> TrackedClient` and current channel membership.
@@ -30,8 +46,12 @@ impl ClientTracker {
         self.own_channel = None;
     }
 
-    /// Synchronize tracked clients from `tsclientlib` bookkeeping state and log changes.
-    pub fn sync_from_book(&mut self, state: &tsclientlib::data::Connection, log_changes: bool) {
+    /// Synchronize tracked clients from `tsclientlib` bookkeeping state and return departed IDs.
+    pub fn sync_from_book(
+        &mut self,
+        state: &tsclientlib::data::Connection,
+        log_changes: bool,
+    ) -> Vec<u16> {
         self.own_client = Some(state.own_client);
         self.own_channel = state.clients.get(&state.own_client).map(|c| c.channel);
 
@@ -79,9 +99,11 @@ impl ClientTracker {
             next.insert(id, entry);
         }
 
-        if log_changes {
-            for (&id, prev) in &self.clients {
-                if !next.contains_key(&id) {
+        let mut left_clients = Vec::new();
+        for (&id, prev) in &self.clients {
+            if !next.contains_key(&id) {
+                left_clients.push(id.0);
+                if log_changes {
                     tracing::info!(
                         client_id = id.0,
                         nickname = %prev.nickname,
@@ -92,6 +114,7 @@ impl ClientTracker {
         }
 
         self.clients = next;
+        left_clients
     }
 
     /// Process incoming book events (such as text messages) and refresh client state.
@@ -100,7 +123,8 @@ impl ClientTracker {
         events: &[Event],
         state: &tsclientlib::data::Connection,
         log_changes: bool,
-    ) {
+    ) -> TrackedBookUpdates {
+        let mut messages = Vec::new();
         for event in events {
             if let Event::Message {
                 target,
@@ -115,10 +139,20 @@ impl ClientTracker {
                     message = %message,
                     "received TS3 message"
                 );
+                messages.push(IncomingTextMessage {
+                    target: *target,
+                    invoker_id: invoker.id,
+                    invoker_name: invoker.name.clone(),
+                    message: message.clone(),
+                });
             }
         }
 
-        self.sync_from_book(state, log_changes);
+        let left_clients = self.sync_from_book(state, log_changes);
+        TrackedBookUpdates {
+            messages,
+            left_clients,
+        }
     }
 
     pub fn own_client_id(&self) -> Option<ClientId> {
@@ -139,19 +173,22 @@ impl ClientTracker {
             .unwrap_or_else(|| format!("Client({})", id.0))
     }
 
-    /// Sorted list of other clients currently in the bot's channel.
-    pub fn own_channel_members(&self) -> Vec<String> {
+    /// Sorted list of `(client_id, nickname)` for other clients currently in the bot's channel.
+    pub fn own_channel_clients(&self) -> Vec<ChannelClientInfo> {
         let Some(own_channel) = self.own_channel else {
             return Vec::new();
         };
 
-        let mut names: Vec<String> = self
+        let mut list: Vec<ChannelClientInfo> = self
             .clients
             .values()
             .filter(|c| Some(c.id) != self.own_client && c.channel_id == own_channel)
-            .map(|c| c.nickname.clone())
+            .map(|c| ChannelClientInfo {
+                client_id: c.id.0,
+                nickname: c.nickname.clone(),
+            })
             .collect();
-        names.sort();
-        names
+        list.sort_by(|a, b| a.nickname.cmp(&b.nickname));
+        list
     }
 }

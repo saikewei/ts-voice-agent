@@ -10,6 +10,9 @@ use tokio::sync::mpsc;
 
 use crate::config::Config;
 use crate::reminder::{beijing_now, parse_due_time_cst, ReminderStore};
+use crate::state::ChannelClientInfo;
+use crate::tts::TtsVoiceOverride;
+use crate::voice::{resolve_channel_client, VoiceManager};
 
 const MAX_TOOL_ROUNDS: usize = 3;
 const SOFT_COMMA_SPLIT_CHARS: usize = 18;
@@ -25,9 +28,12 @@ pub enum TurnInput {
 #[derive(Debug, Clone)]
 pub struct TurnMetadata {
     pub speaker: String,
+    pub speaker_id: Option<u16>,
     pub channel_members: Vec<String>,
+    pub channel_clients: Vec<ChannelClientInfo>,
     pub bot_nickname: String,
     pub enable_search: bool,
+    pub turn_voice_override: Option<Arc<std::sync::Mutex<Option<TtsVoiceOverride>>>>,
 }
 
 /// Completed LLM turn summary.
@@ -324,10 +330,15 @@ pub struct LlmClient {
     model: String,
     enable_thinking: bool,
     reminders: Arc<dyn ReminderStore>,
+    voice_manager: Arc<VoiceManager>,
 }
 
 impl LlmClient {
-    pub fn new(cfg: &Config, reminders: Arc<dyn ReminderStore>) -> Result<Option<Self>> {
+    pub fn new(
+        cfg: &Config,
+        reminders: Arc<dyn ReminderStore>,
+        voice_manager: Arc<VoiceManager>,
+    ) -> Result<Option<Self>> {
         let Some(api_key) = cfg.dashscope_api_key.clone() else {
             tracing::warn!("DASHSCOPE_API_KEY is unset; LLM brain disabled until configured");
             return Ok(None);
@@ -345,6 +356,7 @@ impl LlmClient {
             model: cfg.dashscope_chat_model.clone(),
             enable_thinking: cfg.llm_enable_thinking,
             reminders,
+            voice_manager,
         }))
     }
 
@@ -368,7 +380,7 @@ impl LlmClient {
         let mut instructions = format!(
             "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储或实时信息能力。只要用户要求设置、查询或取消提醒，必须直接调用 create_reminder / list_reminders / cancel_reminder 工具（时间以用户输入中的当前北京时间为准），严禁未调用工具就口头假装“已经设置好”；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
+             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、切换音色（包括切回默认原声）、用某人的声音说这句话或删除音色，必须调用 clone_voice / list_voices / switch_voice / speak_as / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；严禁未调用工具就口头假装操作成功；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
              2. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼（一般1到3句话），禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
              3. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
             meta.bot_nickname
@@ -527,12 +539,24 @@ impl LlmClient {
             let can_chain_prev = round_res.response_id.is_some();
             for fc in round_res.function_calls {
                 tools_used.push(fc.name.clone());
-                let result_json = if fc.name == "clear_conversation" {
-                    cleared_context = true;
-                    json!({ "ok": true, "cleared": true }).to_string()
-                } else {
-                    execute_reminder_tool(&self.reminders, &meta.speaker, &fc.name, &fc.arguments)
+                let result_json = match fc.name.as_str() {
+                    "clear_conversation" => {
+                        cleared_context = true;
+                        json!({ "ok": true, "cleared": true }).to_string()
+                    }
+                    "create_reminder" | "list_reminders" | "cancel_reminder" => {
+                        execute_reminder_tool(
+                            &self.reminders,
+                            &meta.speaker,
+                            &fc.name,
+                            &fc.arguments,
+                        )
                         .await
+                    }
+                    _ => {
+                        execute_voice_tool(&self.voice_manager, &meta, &fc.name, &fc.arguments)
+                            .await
+                    }
                 };
                 tracing::info!(tool = %fc.name, result = %result_json, "executed LLM function tool");
                 if !can_chain_prev {
@@ -886,7 +910,7 @@ struct FunctionCallItem {
 }
 
 fn build_responses_tools(include_web_search: bool) -> Value {
-    let mut tools = Vec::with_capacity(5);
+    let mut tools = Vec::with_capacity(10);
     if include_web_search {
         tools.push(json!({ "type": "web_search" }));
     }
@@ -946,6 +970,78 @@ fn build_responses_tools(include_web_search: bool) -> Value {
             "properties": {}
         }
     }));
+    tools.push(json!({
+        "type": "function",
+        "name": "clone_voice",
+        "description": "从当前语音频道最近几秒的滚动录音缓存中提取目标成员的声音并用 cosyvoice-v3-flash 进行异步复刻。目标成员需要先在频道里说满3秒。复刻提交后约5~15秒完成并自动切换。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_speaker": {
+                    "type": "string",
+                    "description": "要复刻声音的成员昵称；若复刻当前说话人自己，传 self 或留空"
+                },
+                "alias": {
+                    "type": "string",
+                    "description": "可选，给新音色起的别名（留空则默认使用目标成员昵称）"
+                }
+            }
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "list_voices",
+        "description": "查询当前已复刻保存的所有音色列表、正在生效的音色、部署中的任务以及频道内已缓存够录音的成员。",
+        "parameters": {
+            "type": "object",
+            "properties": {}
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "switch_voice",
+        "description": "切换后续默认回复使用的音色，传入已保存的音色名称/来源昵称，或传 default / 默认 恢复系统原声。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "voice_name": {
+                    "type": "string",
+                    "description": "目标音色名称，或传 default 恢复默认原声"
+                }
+            },
+            "required": ["voice_name"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "speak_as",
+        "description": "仅在本轮回复中临时使用指定音色朗读，不修改后续默认的全局音色设置。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "voice_name": {
+                    "type": "string",
+                    "description": "本轮临时使用的音色名称，或传 default 使用系统原声"
+                }
+            },
+            "required": ["voice_name"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "delete_voice",
+        "description": "删除一个不再需要的已复刻音色。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "voice_name": {
+                    "type": "string",
+                    "description": "要删除的音色名称"
+                }
+            },
+            "required": ["voice_name"]
+        }
+    }));
 
     Value::Array(tools)
 }
@@ -989,6 +1085,169 @@ async fn execute_reminder_tool(
             };
             match store.cancel(id).await {
                 Ok(removed) => json!({ "ok": true, "cancelled": removed, "id": id }).to_string(),
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            }
+        }
+        other => json!({ "error": format!("unknown tool: {other}") }).to_string(),
+    }
+}
+
+async fn execute_voice_tool(
+    vm: &Arc<VoiceManager>,
+    meta: &TurnMetadata,
+    name: &str,
+    raw_args: &str,
+) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    match name {
+        "clone_voice" => {
+            let target_raw = args
+                .get("target_speaker")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let alias = args
+                .get("alias")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let target_is_self = match target_raw {
+                None => true,
+                Some(t) => {
+                    let lower = t.to_ascii_lowercase();
+                    t == "我" || t == "自己" || lower == "me" || lower == "self"
+                }
+            };
+
+            let resolved = if target_is_self {
+                if let Some(id) = meta.speaker_id {
+                    Ok((id, meta.speaker.clone()))
+                } else {
+                    resolve_channel_client(&meta.channel_clients, &meta.speaker)
+                        .map(|c| (c.client_id, c.nickname.clone()))
+                }
+            } else {
+                resolve_channel_client(&meta.channel_clients, target_raw.unwrap_or_default())
+                    .map(|c| (c.client_id, c.nickname.clone()))
+            };
+
+            let (source_id, source_name) = match resolved {
+                Ok(pair) => pair,
+                Err(err) => return json!({ "error": err.to_string() }).to_string(),
+            };
+
+            match vm
+                .start_clone_from_buffer(
+                    source_id,
+                    Some(&source_name),
+                    alias,
+                    &meta.speaker,
+                    true,
+                    None,
+                )
+                .await
+            {
+                Ok(res) => json!({
+                    "ok": true,
+                    "status": "deploying",
+                    "alias": res.alias,
+                    "source_speaker": res.source_nickname,
+                    "duration_secs": (res.duration_secs * 10.0).round() / 10.0,
+                    "target_model": vm.clone_model,
+                    "message": "声音复刻任务已提交，大约5到15秒部署完成后会自动切换并在频道文字通知。"
+                })
+                .to_string(),
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            }
+        }
+        "list_voices" => match vm.list_snapshot().await {
+            Ok(snap) => json!({ "ok": true, "snapshot": snap }).to_string(),
+            Err(err) => json!({ "error": err.to_string() }).to_string(),
+        },
+        "switch_voice" => {
+            let Some(voice_name) = args
+                .get("voice_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "error": "voice_name is required" }).to_string();
+            };
+            match vm.switch_active(voice_name).await {
+                Ok(Some(v)) => json!({
+                    "ok": true,
+                    "active_alias": v.alias,
+                    "source_nickname": v.source_nickname,
+                    "target_model": v.target_model
+                })
+                .to_string(),
+                Ok(None) => json!({
+                    "ok": true,
+                    "active_alias": Value::Null,
+                    "default_voice": vm.default_voice
+                })
+                .to_string(),
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            }
+        }
+        "speak_as" => {
+            let Some(voice_name) = args
+                .get("voice_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "error": "voice_name is required" }).to_string();
+            };
+
+            let override_val = if crate::voice::is_reserved_default_name(voice_name) {
+                TtsVoiceOverride {
+                    model: Some(vm.default_model.clone()),
+                    voice: Some(vm.default_voice.clone()),
+                }
+            } else {
+                match vm.resolve_voice(voice_name).await {
+                    Ok(Some(v)) => TtsVoiceOverride {
+                        model: Some(v.target_model),
+                        voice: Some(v.voice_id),
+                    },
+                    Ok(None) => {
+                        return json!({
+                            "error": format!("未找到已复刻的音色「{voice_name}」")
+                        })
+                        .to_string();
+                    }
+                    Err(err) => return json!({ "error": err.to_string() }).to_string(),
+                }
+            };
+
+            if let Some(slot) = meta.turn_voice_override.as_ref() {
+                *slot.lock().expect("turn voice override lock poisoned") = Some(override_val);
+            }
+            json!({
+                "ok": true,
+                "voice_name": voice_name,
+                "scope": "current_turn_only"
+            })
+            .to_string()
+        }
+        "delete_voice" => {
+            let Some(voice_name) = args
+                .get("voice_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "error": "voice_name is required" }).to_string();
+            };
+            match vm.delete_voice(voice_name).await {
+                Ok(deleted) => json!({
+                    "ok": true,
+                    "deleted_alias": deleted.alias,
+                    "source_nickname": deleted.source_nickname
+                })
+                .to_string(),
                 Err(err) => json!({ "error": err.to_string() }).to_string(),
             }
         }
@@ -1115,14 +1374,16 @@ mod tests {
         let input = vec![json!({ "role": "user", "content": "hi" })];
         let tools_with_search = build_responses_tools(true);
         let arr = tools_with_search.as_array().expect("tools array");
-        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.len(), 10);
         assert_eq!(arr[0]["type"], "web_search");
         assert_eq!(arr[1]["type"], "function");
         assert_eq!(arr[1]["name"], "create_reminder");
         assert_eq!(arr[4]["name"], "clear_conversation");
+        assert_eq!(arr[5]["name"], "clone_voice");
+        assert_eq!(arr[9]["name"], "delete_voice");
 
         let tools_without_search = build_responses_tools(false);
-        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(4));
+        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(9));
 
         let stateful = build_responses_request_body(
             "qwen3.8-omni-flash",
@@ -1202,23 +1463,37 @@ mod tests {
     async fn live_dashscope_e2e_text_search_reminder_audio_and_tts() {
         use crate::audio::wav::pcm16_to_wav_data_uri;
         use crate::config::Config;
+        use crate::state::RuntimeSwitches;
         use crate::tts::cosyvoice::CosyVoiceTts;
         use crate::tts::TtsProvider;
+        use crate::voice::{MemoryVoiceStore, RollingSpeechBank};
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let cfg = Config::load(None).expect("Config::load should succeed");
         let store: Arc<dyn ReminderStore> = Arc::new(MemoryReminderStore::default());
-        let llm = LlmClient::new(&cfg, Arc::clone(&store))
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::new(RuntimeSwitches::from_config(&cfg)),
+            )
+            .expect("VoiceManager::from_config"),
+        );
+        let llm = LlmClient::new(&cfg, Arc::clone(&store), voice_manager)
             .expect("LlmClient::new")
             .expect("DASHSCOPE_API_KEY must be set in .env for live test");
         let tts = CosyVoiceTts::new(&cfg).expect("CosyVoiceTts must be configured");
 
         let meta = TurnMetadata {
             speaker: "Tester".to_string(),
+            speaker_id: None,
             channel_members: vec!["Tester".to_string()],
+            channel_clients: Vec::new(),
             bot_nickname: cfg.nickname.clone(),
             enable_search: true,
+            turn_voice_override: None,
         };
         let mut session = SessionContext::new(900, 20, 16_000);
         let mut failures: Vec<String> = Vec::new();
@@ -1426,7 +1701,10 @@ mod tests {
             }
             total_samples
         });
-        match tts.synthesize_text("你好，语音测试正常。", pcm_tx).await {
+        match tts
+            .synthesize_text_with_voice("你好，语音测试正常。", pcm_tx, None)
+            .await
+        {
             Ok(()) => {
                 let samples = collector.await.expect("collector join");
                 println!(
