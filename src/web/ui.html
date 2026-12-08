@@ -943,7 +943,7 @@
         </div>
         <div class="brand-text">
           <h1>
-            <span>小爱同学 · 语音助手控制台</span>
+            <span id="brand-title">小爱同学 · 语音助手控制台</span>
             <span id="conn-pill" class="conn-pill offline">
               <span class="dot"></span>
               <span id="conn-label">连接中</span>
@@ -958,6 +958,7 @@
       </div>
 
       <div class="header-actions">
+        <button id="btn-nick" type="button" class="btn btn-sm">修改昵称</button>
         <button id="btn-token" type="button" class="btn btn-sm">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
@@ -1254,6 +1255,22 @@
     </div>
   </main>
 
+  <!-- Nickname Modal -->
+  <div id="nick-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="nick-modal-title">
+    <div class="modal-card">
+      <h3 id="nick-modal-title" class="modal-title">修改机器人 TS3 昵称</h3>
+      <p class="modal-desc">
+        实时更新当前在线昵称（3~30 个字符，仅内存生效，重启恢复默认：<span id="nick-default-label" class="mono">小爱同学</span>）。
+      </p>
+      <input id="nick-input" type="text" maxlength="30" placeholder="输入 3~30 位新昵称" autocomplete="off" />
+      <div class="field-row" style="justify-content: flex-end;">
+        <button id="btn-nick-reset" type="button" class="btn btn-sm">恢复默认</button>
+        <button id="btn-nick-cancel" type="button" class="btn btn-sm">取消</button>
+        <button id="btn-nick-save" type="button" class="btn btn-sm btn-primary">确认修改</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Token Auth Modal -->
   <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
     <div class="modal-card">
@@ -1308,6 +1325,9 @@
 
       const state = {
         switches: {},
+        currentNickname: "",
+        defaultNickname: "小爱同学",
+        connected: false,
         lastTurnsJson: "",
         lastRemindersJson: "",
         lastVoicesJson: "",
@@ -1672,7 +1692,14 @@
 
         const serverName = conn.server_name || "未知服务器";
         const nickname = conn.nickname || "—";
+        state.connected = online;
+        state.currentNickname = conn.nickname || "";
+        if (data.default_nickname) {
+          state.defaultNickname = data.default_nickname;
+        }
+        $("brand-title").textContent = nickname + " · 语音助手控制台";
         $("brand-sub").textContent = serverName + " · 昵称: " + nickname;
+        $("btn-nick").disabled = !online;
 
         $("kpi-channel").textContent = conn.channel_name || "未进入频道";
         renderMembers(conn.members);
@@ -1997,6 +2024,36 @@
         $("token-modal").classList.add("hidden");
       }
 
+      function openNickModal() {
+        $("nick-input").value = state.currentNickname || "";
+        $("nick-default-label").textContent = state.defaultNickname || "小爱同学";
+        $("nick-modal").classList.remove("hidden");
+        $("nick-input").focus();
+        $("nick-input").select();
+      }
+
+      function closeNickModal() {
+        $("nick-modal").classList.add("hidden");
+      }
+
+      async function submitNickname(targetNick) {
+        const btns = [$("btn-nick-save"), $("btn-nick-reset")];
+        btns.forEach((b) => { b.disabled = true; });
+        try {
+          const res = await apiFetch("/api/nickname", {
+            method: "POST",
+            body: JSON.stringify({ nickname: targetNick })
+          });
+          closeNickModal();
+          toast("昵称已修改为「" + (res.nickname || "") + "」");
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btns.forEach((b) => { b.disabled = false; });
+        }
+      }
+
       // Wire events
       $("tab-ask").addEventListener("click", () => switchTab("ask"));
       $("tab-speak").addEventListener("click", () => switchTab("speak"));
@@ -2181,6 +2238,27 @@
       $("btn-kw-reload").addEventListener("click", () => loadKeywords(true));
       $("btn-kw-save").addEventListener("click", saveKeywords);
 
+      $("btn-nick").addEventListener("click", openNickModal);
+      $("btn-nick-cancel").addEventListener("click", closeNickModal);
+      $("btn-nick-save").addEventListener("click", () => {
+        const val = $("nick-input").value.trim();
+        if (!val) {
+          toast("请输入 3~30 个字符的新昵称", "err");
+          return;
+        }
+        submitNickname(val);
+      });
+      $("btn-nick-reset").addEventListener("click", () => submitNickname("reset"));
+      $("nick-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          $("btn-nick-save").click();
+        }
+      });
+      $("nick-modal").addEventListener("click", (e) => {
+        if (e.target === $("nick-modal")) closeNickModal();
+      });
+
       $("btn-token").addEventListener("click", openTokenModal);
       $("btn-auth-banner").addEventListener("click", openTokenModal);
       $("btn-token-cancel").addEventListener("click", closeTokenModal);
@@ -2202,8 +2280,9 @@
         if (e.target === $("token-modal")) closeTokenModal();
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && !$("token-modal").classList.contains("hidden")) {
-          closeTokenModal();
+        if (e.key === "Escape") {
+          if (!$("nick-modal").classList.contains("hidden")) closeNickModal();
+          if (!$("token-modal").classList.contains("hidden")) closeTokenModal();
         }
       });
 

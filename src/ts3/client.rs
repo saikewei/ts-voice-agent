@@ -1,17 +1,18 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::prelude::*;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-use tsclientlib::messages::c2s::OutSendTextMessagePart;
+use tsclientlib::messages::c2s::{OutClientUpdatePart, OutSendTextMessagePart};
 use tsclientlib::{
-    ChannelId, ClientId, Connection, DisconnectOptions, Identity, OutCommandExt, StreamItem,
-    TextMessageTargetMode,
+    ChannelId, ClientId, Connection, DisconnectOptions, Identity, MessageHandle, OutCommandExt,
+    StreamItem, TextMessageTargetMode,
 };
 use tsproto_packets::packets::{AudioData, OutPacket};
 
@@ -24,7 +25,10 @@ use crate::config::Config;
 use crate::health;
 use crate::llm::{LlmClient, TurnInput, TurnMetadata};
 use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
-use crate::state::{AgentActivity, AppState, ChannelClientInfo, ControlCommand, RuntimeSwitches};
+use crate::state::{
+    validate_ts_nickname, AgentActivity, AppState, ChannelClientInfo, ControlCommand,
+    RuntimeSwitches,
+};
 use crate::ts3::commands::{help_text, parse_chat_command, ChatCommand, ChatReplyTarget};
 use crate::ts3::identity as ts_identity;
 use crate::ts3::tracker::{ClientTracker, IncomingTextMessage};
@@ -45,7 +49,16 @@ struct AiRuntime {
     thinking_chime: PreEncodedOpus,
     wake_chime: PreEncodedOpus,
     state: AppState,
-    bot_nickname: String,
+}
+
+enum NickChangeReply {
+    Chat(ChatReplyTarget),
+    Web(oneshot::Sender<std::result::Result<String, String>>),
+}
+
+struct PendingNickChange {
+    requested: String,
+    reply: NickChangeReply,
 }
 
 /// Run the resilient TS3 client loop until SIGINT / SIGTERM.
@@ -107,7 +120,6 @@ pub async fn run(cfg: Config) -> Result<()> {
         thinking_chime,
         wake_chime,
         state: app_state.clone(),
-        bot_nickname: cfg.nickname.clone(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -219,7 +231,7 @@ async fn run_session(
 ) -> Result<SessionExit> {
     let mut opts = Connection::build(cfg.server_address.clone())
         .identity(identity.clone())
-        .name(cfg.nickname.clone())
+        .name(ai.state.nickname())
         .input_muted(false)
         .output_muted(false)
         .input_hardware_enabled(true)
@@ -260,6 +272,7 @@ async fn run_session(
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     let (chat_reply_tx, mut chat_reply_rx) = mpsc::unbounded_channel::<(ChatReplyTarget, String)>();
+    let mut pending_nick_changes: HashMap<MessageHandle, PendingNickChange> = HashMap::new();
     let mut is_connected = false;
     let mut last_health_refresh = Instant::now() - HEALTH_REFRESH_INTERVAL;
     let mut last_bank_prune = Instant::now();
@@ -437,6 +450,16 @@ async fn run_session(
                         .clear();
                     tracing::info!("cleared conversation session context");
                 }
+                ControlCommand::SetNickname { nickname, reply } => {
+                    request_nickname_change(
+                        &mut con,
+                        is_connected,
+                        ai,
+                        &mut pending_nick_changes,
+                        &nickname,
+                        NickChangeReply::Web(reply),
+                    );
+                }
                 ControlCommand::CompactContext => {
                     maybe_spawn_compaction(ai, true);
                 }
@@ -472,6 +495,9 @@ async fn run_session(
 
                         let channel_name = tracker.own_channel_name(state);
                         let clients = tracker.own_channel_clients();
+                        if let Some(own) = state.clients.get(&state.own_client) {
+                            ai.state.set_nickname(own.name.clone());
+                        }
                         let members: Vec<String> =
                             clients.iter().map(|c| c.nickname.clone()).collect();
                         let sync_pairs: Vec<(u16, String)> = clients
@@ -526,10 +552,12 @@ async fn run_session(
                     for (msg, reply_target, cmd) in parsed_commands {
                         handle_chat_command(
                             &mut con,
+                            is_connected,
                             ai,
                             &tracker,
                             &playback,
                             &mut active_turn,
+                            &mut pending_nick_changes,
                             &chat_reply_tx,
                             msg,
                             reply_target,
@@ -563,6 +591,10 @@ async fn run_session(
                     playback.stop();
                     perception.reset_all();
                     tracker.clear();
+                    fail_pending_nick_changes(
+                        &mut pending_nick_changes,
+                        "TS3 连接已断开，改名请求未确认",
+                    );
                     ai.state
                         .set_connected(false, String::new(), String::new(), Vec::new());
                     tracing::warn!(
@@ -596,8 +628,52 @@ async fn run_session(
 
                     perception.send_packet(from, seq_id, is_whisper, codec, payload);
                 }
+                StreamItem::MessageResult(handle, res) => {
+                    if let Some(pending) = pending_nick_changes.remove(&handle) {
+                        match res {
+                            Ok(()) => {
+                                ai.state.set_nickname(pending.requested.clone());
+                                tracing::info!(nickname = %pending.requested, "updated TS3 bot nickname");
+                                match pending.reply {
+                                    NickChangeReply::Chat(target) => {
+                                        if is_connected {
+                                            send_reply_text(
+                                                &mut con,
+                                                target,
+                                                &format!(
+                                                    "✅ 昵称已修改为「{}」。",
+                                                    pending.requested
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    NickChangeReply::Web(tx) => {
+                                        let _ = tx.send(Ok(pending.requested));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("改名被 TS3 服务器拒绝：{err}");
+                                tracing::warn!(
+                                    requested = %pending.requested,
+                                    error = %err,
+                                    "TS3 server rejected nickname change"
+                                );
+                                match pending.reply {
+                                    NickChangeReply::Chat(target) => {
+                                        if is_connected {
+                                            send_reply_text(&mut con, target, &format!("❌ {msg}"));
+                                        }
+                                    }
+                                    NickChangeReply::Web(tx) => {
+                                        let _ = tx.send(Err(msg));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 StreamItem::MessageEvent(_)
-                | StreamItem::MessageResult(_, _)
                 | StreamItem::FileDownload(_, _)
                 | StreamItem::FileUpload(_, _)
                 | StreamItem::FiletransferFailed(_, _)
@@ -606,6 +682,7 @@ async fn run_session(
         }
     };
 
+    fail_pending_nick_changes(&mut pending_nick_changes, "TS3 会话已结束，改名请求未确认");
     if let Some(handle) = active_turn.take() {
         handle.abort();
         let _ = handle.await;
@@ -642,13 +719,118 @@ fn send_reply_text(con: &mut Connection, target: ChatReplyTarget, message: &str)
     }
 }
 
+fn reply_nick_error(con: &mut Connection, is_connected: bool, reply: NickChangeReply, msg: String) {
+    match reply {
+        NickChangeReply::Chat(target) => {
+            if is_connected {
+                send_reply_text(con, target, &format!("❌ {msg}"));
+            }
+        }
+        NickChangeReply::Web(tx) => {
+            let _ = tx.send(Err(msg));
+        }
+    }
+}
+
+fn request_nickname_change(
+    con: &mut Connection,
+    is_connected: bool,
+    ai: &Arc<AiRuntime>,
+    pending_nick_changes: &mut HashMap<MessageHandle, PendingNickChange>,
+    raw_nick: &str,
+    reply: NickChangeReply,
+) {
+    let trimmed = raw_nick.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if trimmed == "默认" || lower == "reset" || lower == "default" {
+        ai.state.default_nickname.as_str()
+    } else {
+        trimmed
+    };
+
+    let validated = match validate_ts_nickname(candidate) {
+        Ok(nick) => nick,
+        Err(err) => {
+            reply_nick_error(con, is_connected, reply, err.to_string());
+            return;
+        }
+    };
+
+    if !is_connected {
+        reply_nick_error(
+            con,
+            is_connected,
+            reply,
+            "TS3 当前未连接，无法实时改名".to_string(),
+        );
+        return;
+    }
+
+    if validated == ai.state.nickname() {
+        match reply {
+            NickChangeReply::Chat(target) => {
+                send_reply_text(con, target, &format!("当前昵称已经是「{validated}」。"));
+            }
+            NickChangeReply::Web(tx) => {
+                let _ = tx.send(Ok(validated));
+            }
+        }
+        return;
+    }
+
+    let update = OutClientUpdatePart {
+        name: Some(Cow::Borrowed(&validated)),
+        input_muted: None,
+        output_muted: None,
+        is_away: None,
+        away_message: None,
+        input_hardware_enabled: None,
+        output_hardware_enabled: None,
+        is_channel_commander: None,
+        avatar_hash: None,
+        phonetic_name: None,
+        talk_power_request: None,
+        talk_power_request_message: None,
+        is_recording: None,
+        badges: None,
+    };
+
+    match update.send_with_result(con) {
+        Ok(handle) => {
+            pending_nick_changes.insert(
+                handle,
+                PendingNickChange {
+                    requested: validated,
+                    reply,
+                },
+            );
+        }
+        Err(err) => {
+            reply_nick_error(con, is_connected, reply, format!("发送改名请求失败：{err}"));
+        }
+    }
+}
+
+fn fail_pending_nick_changes(
+    pending_nick_changes: &mut HashMap<MessageHandle, PendingNickChange>,
+    reason: &str,
+) {
+    for (_, pending) in pending_nick_changes.drain() {
+        if let NickChangeReply::Web(tx) = pending.reply {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_chat_command(
     con: &mut Connection,
+    is_connected: bool,
     ai: &Arc<AiRuntime>,
     tracker: &ClientTracker,
     playback: &Arc<PlaybackHandle>,
     active_turn: &mut Option<JoinHandle<()>>,
+    pending_nick_changes: &mut HashMap<MessageHandle, PendingNickChange>,
     chat_reply_tx: &mpsc::UnboundedSender<(ChatReplyTarget, String)>,
     msg: IncomingTextMessage,
     reply_target: ChatReplyTarget,
@@ -731,6 +913,25 @@ fn handle_chat_command(
                 };
                 let _ = tx.send((reply_target, text));
             });
+        }
+        ChatCommand::SetNickname { nickname } => {
+            let Some(raw_nick) = nickname.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "用法：#nick <新昵称>（3~30 字符；#nick reset 恢复默认昵称）",
+                );
+                return;
+            };
+            request_nickname_change(
+                con,
+                is_connected,
+                ai,
+                pending_nick_changes,
+                raw_nick,
+                NickChangeReply::Chat(reply_target),
+            );
         }
         ChatCommand::Clone { target, alias } => {
             let clients = tracker.own_channel_clients();
@@ -1048,8 +1249,8 @@ fn spawn_ai_turn_task(
             speaker_id,
             channel_members,
             channel_clients,
-            bot_nickname: ai.bot_nickname.clone(),
             enable_search: ai.state.switches.llm_enable_search.load(Ordering::Relaxed),
+            bot_nickname: ai.state.nickname(),
             turn_voice_override: Some(Arc::clone(&turn_voice_override)),
         };
 

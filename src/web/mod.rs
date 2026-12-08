@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path as AxumPath, Request, State};
@@ -12,14 +13,14 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::llm::ContextSnapshot;
 use crate::reminder::{beijing_now, parse_due_time_cst};
 use crate::state::{
-    AppState, ChannelClientInfo, ConnectionSnapshot, ControlCommand, SwitchesPatch,
-    SwitchesSnapshot, TurnRecord,
+    validate_ts_nickname, AppState, ChannelClientInfo, ConnectionSnapshot, ControlCommand,
+    SwitchesPatch, SwitchesSnapshot, TurnRecord,
 };
 use crate::voice::resolve_channel_client;
 
@@ -36,6 +37,7 @@ pub fn build_router(app: AppState, token: Option<String>) -> Router {
     let api = Router::new()
         .route("/status", get(get_status))
         .route("/switches", post(post_switches))
+        .route("/nickname", post(post_nickname))
         .route("/stop", post(post_stop))
         .route("/speak", post(post_speak))
         .route("/ask", post(post_ask))
@@ -122,6 +124,7 @@ async fn index_html() -> Html<&'static str> {
 struct StatusResponse {
     connection: ConnectionSnapshot,
     channel_clients: Vec<ChannelClientInfo>,
+    default_nickname: String,
     uptime_secs: u64,
     active_decoders: usize,
     rss_kb: Option<u64>,
@@ -142,6 +145,7 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
     Json(StatusResponse {
         connection: app.connection_snapshot(),
         channel_clients: app.channel_clients(),
+        default_nickname: app.default_nickname.clone(),
         uptime_secs: app.started_at.elapsed().as_secs(),
         active_decoders: app.active_decoders.load(Ordering::Relaxed),
         rss_kb: read_process_rss_kb(),
@@ -164,6 +168,67 @@ async fn post_switches(
 ) -> Json<SwitchesSnapshot> {
     state.app.switches.apply_patch(&patch);
     Json(state.app.switches.snapshot())
+}
+
+#[derive(Deserialize)]
+struct SetNicknameRequest {
+    nickname: Option<String>,
+}
+
+async fn post_nickname(
+    State(state): State<WebState>,
+    Json(req): Json<SetNicknameRequest>,
+) -> impl IntoResponse {
+    let target_nick = match req
+        .nickname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => state.app.default_nickname.clone(),
+        Some(raw) => {
+            let lower = raw.to_ascii_lowercase();
+            if raw == "默认" || lower == "reset" || lower == "default" {
+                state.app.default_nickname.clone()
+            } else {
+                match validate_ts_nickname(raw) {
+                    Ok(valid) => valid,
+                    Err(err) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
+                }
+            }
+        }
+    };
+
+    if !state.app.connection_snapshot().connected {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "TS3 当前未连接，无法实时改名",
+        );
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if let Err(err) = state
+        .app
+        .control_tx
+        .send(ControlCommand::SetNickname {
+            nickname: target_nick,
+            reply: reply_tx,
+        })
+        .await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
+
+    match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(Ok(nick))) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "nickname": nick })),
+        )
+            .into_response(),
+        Ok(Ok(Err(msg))) => api_error(StatusCode::CONFLICT, msg),
+        Ok(Err(_)) => api_error(StatusCode::SERVICE_UNAVAILABLE, "改名请求已取消"),
+        Err(_) => api_error(StatusCode::GATEWAY_TIMEOUT, "等待 TS3 服务器确认超时"),
+    }
 }
 
 async fn post_stop(State(state): State<WebState>) -> impl IntoResponse {
@@ -863,6 +928,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn nickname_endpoint_validates_and_forwards() {
+        let mut cfg = Config::for_tests();
+        cfg.kws_keywords_path = std::env::temp_dir().join(format!(
+            "ts_voice_web_nick_{}/keywords.txt",
+            std::process::id()
+        ));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let reminders = Arc::new(MemoryReminderStore::default());
+        let switches = Arc::new(RuntimeSwitches::from_config(&cfg));
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::clone(&switches),
+            )
+            .unwrap(),
+        );
+        let default_nick = cfg.nickname.clone();
+        let app_state = AppState::new(
+            &cfg,
+            "test-uid".to_string(),
+            switches,
+            Arc::new(AtomicUsize::new(0)),
+            reminders,
+            voice_manager,
+            true,
+            true,
+            ctrl_tx,
+        );
+        let router = build_router(app_state.clone(), None);
+
+        // 1. Validation rejects <3 chars and control chars -> 400
+        let short_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nickname")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nickname":"ab"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_resp.status(), StatusCode::BAD_REQUEST);
+
+        let ctrl_char_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nickname")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nickname":"bad\nname"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_char_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Disconnected state -> 503
+        let disconn_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nickname")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nickname":"新小爱"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disconn_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Connected + coordinator acks Ok -> 200
+        app_state.set_connected(true, "TestSrv".into(), "Main".into(), Vec::new());
+        let coord = tokio::spawn(async move {
+            if let Some(ControlCommand::SetNickname { nickname, reply }) = ctrl_rx.recv().await {
+                assert_eq!(nickname, "新小爱");
+                let _ = reply.send(Ok(nickname));
+            }
+            if let Some(ControlCommand::SetNickname { nickname, reply }) = ctrl_rx.recv().await {
+                assert_eq!(nickname, default_nick);
+                let _ = reply.send(Err("duplicate nickname".to_string()));
+            }
+        });
+
+        let ok_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nickname")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nickname":"新小爱"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // 4. Reset + coordinator returns error -> 409
+        let conflict_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/nickname")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"nickname":"reset"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        coord.await.unwrap();
     }
 
     #[test]

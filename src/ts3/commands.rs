@@ -21,6 +21,9 @@ pub enum ChatCommand {
     DeleteVoice {
         target: Option<String>,
     },
+    SetNickname {
+        nickname: Option<String>,
+    },
     StopPlayback,
     ClearContext,
     Help,
@@ -120,6 +123,15 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
                 target: args.into_iter().next(),
             })
         }
+        "nick" | "nickname" | "rename" | "改名" | "昵称" => {
+            let clean = unwrap_matching_quotes(tail.trim());
+            let nickname = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+            Some(ChatCommand::SetNickname { nickname })
+        }
         "stop" | "闭嘴" | "停止" => Some(ChatCommand::StopPlayback),
         "clear" | "清空" | "重置" => Some(ChatCommand::ClearContext),
         "help" | "帮助" | "指令" => Some(ChatCommand::Help),
@@ -142,8 +154,21 @@ pub fn help_text() -> &'static str {
      • #say <文本>  — 用当前音色朗读文本（支持 #say @音色名 文本 临时指定）\n\
      • #sayas <音色名> <文本>  — 用指定音色朗读一句\n\
      • #delvoice <音色名>  — 删除已复刻的音色\n\
+     • #nick <新昵称|reset>  — 临时修改机器人 TS 昵称（3~30 字符，重启恢复默认）\n\
      • #stop  — 立即打断当前说话\n\
      • #clear — 清空对话上下文"
+}
+
+fn unwrap_matching_quotes(input: &str) -> &str {
+    if let Some(inner) = input
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| input.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+    {
+        inner.trim()
+    } else {
+        input
+    }
 }
 
 fn split_first_token(input: &str) -> (&str, &str) {
@@ -270,6 +295,34 @@ mod tests {
             parse_chat_command("#delvoice 老张"),
             Some(ChatCommand::DeleteVoice {
                 target: Some("老张".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#nick"),
+            Some(ChatCommand::SetNickname { nickname: None })
+        );
+        assert_eq!(
+            parse_chat_command("#nick 小爱 2.0"),
+            Some(ChatCommand::SetNickname {
+                nickname: Some("小爱 2.0".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command(r#"#nick "小爱 2.0""#),
+            Some(ChatCommand::SetNickname {
+                nickname: Some("小爱 2.0".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#nick reset"),
+            Some(ChatCommand::SetNickname {
+                nickname: Some("reset".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#改名 新名字"),
+            Some(ChatCommand::SetNickname {
+                nickname: Some("新名字".to_string()),
             })
         );
         assert_eq!(parse_chat_command("#stop"), Some(ChatCommand::StopPlayback));

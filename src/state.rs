@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::config::Config;
 use crate::llm::{ContextSnapshot, SessionContext};
@@ -134,6 +135,22 @@ pub struct ChannelClientInfo {
     pub nickname: String,
 }
 
+/// Validate a runtime TS3 nickname according to TeamSpeak 3 constraints (3..=30 chars, no control chars).
+pub fn validate_ts_nickname(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("昵称不能为空");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("昵称不能包含控制字符");
+    }
+    let len = trimmed.chars().count();
+    if !(3..=30).contains(&len) {
+        bail!("昵称长度需为 3~30 个字符（TeamSpeak 3 要求），当前 {len} 个字符");
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Commands dispatched from the Web console into the TS3 coordinator loop.
 #[derive(Debug)]
 pub enum ControlCommand {
@@ -146,6 +163,10 @@ pub enum ControlCommand {
     AskText {
         speaker: String,
         text: String,
+    },
+    SetNickname {
+        nickname: String,
+        reply: oneshot::Sender<std::result::Result<String, String>>,
     },
     ClearContext,
     CompactContext,
@@ -166,6 +187,7 @@ pub struct AppState {
     pub tts_configured: bool,
     pub tts_model: String,
     pub tts_voice: String,
+    pub default_nickname: String,
     pub control_tx: mpsc::Sender<ControlCommand>,
     pub context: Arc<Mutex<SessionContext>>,
     conn: Arc<Mutex<ConnectionSnapshot>>,
@@ -199,6 +221,7 @@ impl AppState {
             tts_configured,
             tts_model: cfg.tts_model.clone(),
             tts_voice: cfg.tts_voice.clone(),
+            default_nickname: cfg.nickname.clone(),
             control_tx,
             context: Arc::new(Mutex::new(SessionContext::new(
                 cfg.context_window_secs,
@@ -310,5 +333,36 @@ impl AppState {
             .lock()
             .expect("context lock poisoned")
             .snapshot()
+    }
+
+    pub fn nickname(&self) -> String {
+        self.conn
+            .lock()
+            .expect("conn snapshot lock poisoned")
+            .nickname
+            .clone()
+    }
+
+    pub fn set_nickname(&self, nickname: String) {
+        let mut guard = self.conn.lock().expect("conn snapshot lock poisoned");
+        if guard.nickname != nickname {
+            guard.nickname = nickname;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ts3_nickname_constraints() {
+        assert_eq!(validate_ts_nickname("小爱同学").unwrap(), "小爱同学");
+        assert_eq!(validate_ts_nickname("  小爱 2.0  ").unwrap(), "小爱 2.0");
+        assert!(validate_ts_nickname("").is_err());
+        assert!(validate_ts_nickname("  ").is_err());
+        assert!(validate_ts_nickname("小星").is_err());
+        assert!(validate_ts_nickname(&"a".repeat(31)).is_err());
+        assert!(validate_ts_nickname("小爱\n同学").is_err());
     }
 }
