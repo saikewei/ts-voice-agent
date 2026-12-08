@@ -7,6 +7,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use crate::audio::history::{
+    DEFAULT_CHANNEL_HISTORY_SECS, MAX_CHANNEL_HISTORY_SECS, MIN_CHANNEL_HISTORY_SECS,
+};
+
 const DEFAULT_NICKNAME: &str = "小星助手";
 const DEFAULT_IDENTITY_PATH: &str = "data/identity.key";
 const DEFAULT_IDENTITY_SECURITY_LEVEL: u8 = 8;
@@ -57,6 +61,7 @@ const DEFAULT_WEB_LISTEN: &str = "127.0.0.1:8095";
 const DEFAULT_VOICE_CLONE_MODEL: &str = "cosyvoice-v3-flash";
 const DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization";
+const DEFAULT_CHANNEL_HISTORY_ENABLED: bool = true;
 
 /// Runtime configuration loaded from optional TOML file and environment variables.
 #[derive(Clone)]
@@ -123,6 +128,8 @@ pub struct Config {
     pub voice_clone_enabled: bool,
     pub voice_clone_model: String,
     pub dashscope_voice_enrollment_url: String,
+    pub channel_history_enabled: bool,
+    pub channel_history_secs: u64,
 }
 
 impl fmt::Debug for Config {
@@ -205,6 +212,8 @@ impl fmt::Debug for Config {
                 "dashscope_voice_enrollment_url",
                 &self.dashscope_voice_enrollment_url,
             )
+            .field("channel_history_enabled", &self.channel_history_enabled)
+            .field("channel_history_secs", &self.channel_history_secs)
             .finish()
     }
 }
@@ -274,6 +283,8 @@ struct FileConfig {
     voice_clone_enabled: Option<bool>,
     voice_clone_model: Option<String>,
     dashscope_voice_enrollment_url: Option<String>,
+    channel_history_enabled: Option<bool>,
+    channel_history_secs: Option<u64>,
 }
 
 trait EnvLookup {
@@ -507,6 +518,12 @@ impl Config {
             dashscope_voice_enrollment_url: non_empty_env(env, "DASHSCOPE_VOICE_ENROLLMENT_URL")
                 .or(file.dashscope_voice_enrollment_url)
                 .unwrap_or_else(|| DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL.to_string()),
+            channel_history_enabled: parse_bool_env(env, "TS_CHANNEL_HISTORY_ENABLED")?
+                .or(file.channel_history_enabled)
+                .unwrap_or(DEFAULT_CHANNEL_HISTORY_ENABLED),
+            channel_history_secs: parse_env(env, "TS_CHANNEL_HISTORY_SECS")?
+                .or(file.channel_history_secs)
+                .unwrap_or(DEFAULT_CHANNEL_HISTORY_SECS),
         };
 
         cfg.validate()?;
@@ -595,6 +612,16 @@ impl Config {
         }
         if self.dashscope_voice_enrollment_url.trim().is_empty() {
             bail!("DASHSCOPE_VOICE_ENROLLMENT_URL must not be empty");
+        }
+        if !(MIN_CHANNEL_HISTORY_SECS..=MAX_CHANNEL_HISTORY_SECS)
+            .contains(&self.channel_history_secs)
+        {
+            bail!(
+                "TS_CHANNEL_HISTORY_SECS must be in {}..={}, got {}",
+                MIN_CHANNEL_HISTORY_SECS,
+                MAX_CHANNEL_HISTORY_SECS,
+                self.channel_history_secs
+            );
         }
         Ok(())
     }

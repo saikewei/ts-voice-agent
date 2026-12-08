@@ -20,6 +20,7 @@
 - **多模态对话引擎（`qwen3.8-omni-flash`）**：通过 DashScope Responses API 发送原生 WAV 语音或文本，支持基于 `previous_response_id` 的有状态多轮会话、后台自动压缩上下文、联网搜索与工具调用。
 - **流式神经 TTS（`cosyvoice-v2` / `cosyvoice-v3-flash`）**：按句通过 CosyVoice WebSocket 流式合成语音，不仅支持按单轮动态切换模型与音色，还支持在同一次回复中通过 `<voice:音色名>` / `<voice:default>` 自由切换多角色声音，实现双人对口相声与频道小剧场。
 - **频道多用户声音复刻（`cosyvoice-v3-flash`）**：在本地内存中为近期发言的最多 8 位成员滚动保留最后 15 秒有效人声（约 3.84 MB 上限）。频道内任何成员都可通过自然语音、`#clone` 指令或 Web 控制台一键复刻自己或他人的声音，复刻音色元数据持久化存储于 Redis（离线可回退内存）。
+- **频道近期讨论回溯（`read_recent_channel_audio`）**：在定长内存中维护最近 60 秒非私聊频道混音时间轴（约 1.92 MB），当成员询问“我们刚刚在聊什么”或让助手评价/接续刚才的讨论时，自动压缩长静音并连同发言人时间轴回传给大模型回听。
 - **定时提醒与 `#` 前缀聊天指令**：基于 Redis（`ZSET` + `HASH`）或内存的定时提醒队列，到点自动频道文字 + 语音播报；提供仅以 `#` 触发的聊天指令（避开 `!` 音乐机器人和 TS3 内置 `/` 命令），包括重启不保留的实时热改名（`#nick`）。
 - **内嵌 Web 控制台（`:8095`）**：基于 Axum 的轻量单页控制台，支持可选 Bearer Token 鉴权（`TS_WEB_TOKEN`）、实时遥测面板、运行开关热切换、直接播报/模拟提问、提醒队列管理、音色复刻库、昵称与 TS3 身份 UID 弹窗及唤醒词热编辑。
 
@@ -152,6 +153,7 @@ cargo run --release -- --config config.toml
 - “现在有哪些音色？” / “恢复你原来的声音”
 - “用老王的声音跟大家打个招呼”
 - “用老王和张三的声音演一段对口相声”
+- “我们刚刚在聊什么？你怎么看？”
 - “清空之前的对话记录”
 
 ### 内嵌 Web 控制台与 API
@@ -181,6 +183,7 @@ cargo run --release -- --config config.toml
 | **唤醒 / KWS / VAD** | `TS_WAKE_KWS_ENABLED`, `TS_WAKE_WHISPER_ENABLED`, `TS_MODELS_DIR`, `TS_KEYWORDS_PATH`, `TS_KWS_SCORE`, `TS_KWS_THRESHOLD`, `TS_VAD_THRESHOLD`, `TS_VAD_SILENCE_MS`, `TS_MAX_RECORD_SECS` | KWS `2.0`/`0.15`，VAD `0.5`/`1200`ms 静音判停，最长单次录音 `15` 秒 |
 | **LLM 与记忆压缩** | `DASHSCOPE_API_KEY`, `DASHSCOPE_CHAT_MODEL`, `TS_LLM_ENABLE_SEARCH`, `TS_CONTEXT_WINDOW_SECS`, `TS_CONTEXT_MAX_TURNS`, `TS_CONTEXT_MAX_TOKENS` | `qwen3.8-omni-flash`、`900`s 空闲窗口、`20` 轮、`16000` tokens |
 | **TTS 与声音复刻** | `DASHSCOPE_TTS_MODEL`, `DASHSCOPE_TTS_VOICE`, `DASHSCOPE_TTS_SAMPLE_RATE`, `TS_VOICE_CLONE_ENABLED`, `TS_VOICE_CLONE_MODEL`, `DASHSCOPE_VOICE_ENROLLMENT_URL` | `cosyvoice-v2`（`longxiaochun_v2`，`48000` Hz）；复刻模型 `cosyvoice-v3-flash` |
+| **频道讨论回溯** | `TS_CHANNEL_HISTORY_ENABLED`, `TS_CHANNEL_HISTORY_SECS` | `true`、默认 `60` 秒滚动缓存（`10..=120` 秒，纯内存） |
 | **Redis / 持久化** | `TS_REMINDER_STORE`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto`（设置 `REDIS_HOST` 时启用 Redis，否则回退内存）、DB `3`、前缀 `ts_voice_agent` |
 | **Web 控制台** | `TS_WEB_ENABLED`, `TS_WEB_LISTEN`, `TS_WEB_PORT`, `TS_WEB_TOKEN` | `true`、`127.0.0.1:8095`（Docker 仅绑定回环 `8095`）、可选 Bearer 鉴权 |
 | **调试与线程控制** | `TS_ECHO_MODE`, `TS_LOG_TS_COMMANDS`, `ORT_NUM_THREADS`, `OMP_NUM_THREADS` | `false`，限制单线程 ORT/OMP（`1`） |
@@ -189,7 +192,7 @@ cargo run --release -- --config config.toml
 
 ## 隐私与安全设计
 
-- **纯内存滚动语音缓冲**：开启 `TS_VOICE_CLONE_ENABLED=true` 时，仅在进程内存中为最近发言的最多 8 名成员保留最近 15 秒有效语音（`RMS >= 0.012`，总量约 3.84 MB）。音频**绝不落盘、绝不写入 Redis**；成员离开视野、30 分钟未发言或断开连接时自动销毁，仅在触发复刻时上传所选切片至 DashScope。
+- **纯内存滚动语音与讨论缓冲**：声音复刻缓存（每成员 15 秒，总量约 3.84 MB）与频道讨论回溯缓存（60 秒混音时间轴，约 1.92 MB，且不录制 Whisper 密语）均**纯内存驻留、绝不落盘、绝不写入 Redis**；断开连接或关闭开关时立即清空，仅在用户触发声音复刻或明确需要回顾刚才的讨论时才会上传对应片段至 DashScope。
 - **默认最小暴露面**：[docker-compose.yml](docker-compose.yml) 仅把 `8095` 绑定到宿主机 `127.0.0.1`。若需远程访问，建议配合 Tailscale Serve 或带 HTTPS 鉴权的反向代理并设置 `TS_WEB_TOKEN`。
 - 安全漏洞披露与敏感文件规范见 [SECURITY.md](SECURITY.md)。
 

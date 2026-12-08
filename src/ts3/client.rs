@@ -17,6 +17,7 @@ use tsclientlib::{
 use tsproto_packets::packets::{AudioData, OutPacket};
 
 use crate::audio::chime::{build_thinking_chime, build_wake_chime, PreEncodedOpus};
+use crate::audio::history::ChannelAudioHistory;
 use crate::audio::perception::{PerceptionEvent, PerceptionHandle, WakeTrigger};
 use crate::audio::playback::PlaybackHandle;
 use crate::audio::wav::pcm16_to_wav_data_uri;
@@ -81,6 +82,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let active_decoders = Arc::new(AtomicUsize::new(0));
     let playback_is_playing = Arc::new(AtomicBool::new(false));
     let rolling_bank = Arc::new(RollingSpeechBank::default());
+    let channel_history = Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs));
 
     let (perception, mut perception_rx) = PerceptionHandle::spawn(
         &cfg,
@@ -88,6 +90,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::clone(&active_decoders),
         Arc::clone(&playback_is_playing),
         Arc::clone(&rolling_bank),
+        Arc::clone(&channel_history),
     )?;
 
     let reminders = build_reminder_store(&cfg).await?;
@@ -98,8 +101,13 @@ pub async fn run(cfg: Config) -> Result<()> {
         rolling_bank,
         Arc::clone(&switches),
     )?);
-    let llm =
-        LlmClient::new(&cfg, Arc::clone(&reminders), Arc::clone(&voice_manager))?.map(Arc::new);
+    let llm = LlmClient::new(
+        &cfg,
+        Arc::clone(&reminders),
+        Arc::clone(&voice_manager),
+        Arc::clone(&channel_history),
+    )?
+    .map(Arc::new);
     let tts: Option<Arc<dyn TtsProvider>> =
         CosyVoiceTts::new(&cfg).map(|p| Arc::new(p) as Arc<dyn TtsProvider>);
 
@@ -112,6 +120,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::clone(&active_decoders),
         Arc::clone(&reminders),
         Arc::clone(&voice_manager),
+        channel_history,
         llm.is_some(),
         tts.is_some(),
         control_tx,
@@ -523,6 +532,7 @@ async fn run_session(
                         "web_ask".to_string(),
                         members,
                         clients,
+                        None,
                         TurnInput::Text(text),
                     ));
                 }
@@ -600,6 +610,7 @@ async fn run_session(
                             .map(|c| (c.client_id, c.nickname.clone()))
                             .collect();
                         ai.state.voice_manager.bank.sync_nicknames(&sync_pairs);
+                        ai.state.channel_history.sync_nicknames(&sync_pairs);
 
                         if first_connect {
                             is_connected = true;
@@ -1145,6 +1156,7 @@ fn handle_chat_command(
                 "chat_theater".to_string(),
                 members,
                 clients,
+                None,
                 TurnInput::Text(text),
             ));
         }
@@ -1279,6 +1291,7 @@ fn handle_perception_event(
             keyword,
             pcm_16k,
             duration_ms,
+            started_at,
         } => {
             let nickname = tracker.nickname(client_id);
             tracing::info!(
@@ -1315,6 +1328,7 @@ fn handle_perception_event(
                 trigger_name.to_string(),
                 members,
                 clients,
+                (trigger == WakeTrigger::Keyword).then_some(started_at),
                 TurnInput::AudioWavDataUri(data_uri),
             ));
         }
@@ -1340,6 +1354,7 @@ fn spawn_ai_turn_task(
     trigger: String,
     channel_members: Vec<String>,
     channel_clients: Vec<ChannelClientInfo>,
+    history_cutoff_at: Option<Instant>,
     input: TurnInput,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1371,6 +1386,12 @@ fn spawn_ai_turn_task(
             channel_members,
             channel_clients,
             enable_search: ai.state.switches.llm_enable_search.load(Ordering::Relaxed),
+            channel_history_enabled: ai
+                .state
+                .switches
+                .channel_history_enabled
+                .load(Ordering::Relaxed),
+            history_cutoff_at,
             bot_nickname: ai.state.nickname(),
         };
 

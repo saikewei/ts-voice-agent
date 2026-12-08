@@ -20,6 +20,7 @@ An ultra-low-memory resident **TeamSpeak 3** voice AI assistant written in Rust.
 - **Multimodal Conversational AI (`qwen3.8-omni-flash`)**: Sends native WAV audio or text to the DashScope Responses API with stateful `previous_response_id` session memory, automatic background context compaction, live web search, and tool calling.
 - **Streaming Neural TTS (`cosyvoice-v2` / `cosyvoice-v3-flash`)**: Streams sentences token-by-token over DashScope CosyVoice WebSocket and dynamically switches model/voice per turn—or seamlessly mid-reply using inline `<voice:alias>` / `<voice:default>` tags for two-person crosstalk and mini-theater skits.
 - **Multi-User Voice Cloning (`cosyvoice-v3-flash`)**: Keeps an in-RAM 15-second rolling speech ring buffer per active speaker (up to 8 LRU speakers, ~3.84 MB cap). Anyone in the TS3 channel can clone their own or another member's voice via natural speech, `#clone`, or the Web Console, with cloned voice metadata persisted in Redis (or in-memory fallback).
+- **Rolling Channel Discussion History (`read_recent_channel_audio`)**: Mixes non-whisper TS3 channel speech onto a fixed 60-second RAM-only timeline (~1.92 MB) with speaker turn tracking and silence-compressed WAV export so the AI can listen back on demand when asked *"What were we just talking about?"* or asked to weigh in on recent discussion.
 - **Scheduled Reminders & `#` Chat Commands**: Persistent Redis/in-memory reminder queue (`ZSET` + `HASH`) with live channel announcements, plus `#`-prefixed TS3 chat commands that avoid conflicts with `!` music bots and TS3 built-in `/` commands, including non-persistent runtime nickname switching (`#nick`).
 - **Embedded Web Console (`:8095`)**: Lightweight Axum single-page control panel with optional Bearer token auth (`TS_WEB_TOKEN`), live status telemetry, runtime toggles, direct speak/ask, reminder queue, voice clone library, nickname & TS3 identity UID modal, and wake-word editor.
 
@@ -152,6 +153,7 @@ After waking the assistant by voice:
 - *"What voices are available?"* / *"Switch back to your default voice."*
 - *"Say hello to everyone using Bob's voice."*
 - *"Perform a short comedy crosstalk skit using Alice and Bob's voices."*
+- *"What were we just talking about? What do you think?"*
 - *"Clear our conversation history."*
 
 ### Embedded Web Console & API
@@ -181,6 +183,7 @@ Configuration loads with precedence **`Environment Variables > TOML file (--conf
 | **Wake, KWS & VAD** | `TS_WAKE_KWS_ENABLED`, `TS_WAKE_WHISPER_ENABLED`, `TS_MODELS_DIR`, `TS_KEYWORDS_PATH`, `TS_KWS_SCORE`, `TS_KWS_THRESHOLD`, `TS_VAD_THRESHOLD`, `TS_VAD_SILENCE_MS`, `TS_MAX_RECORD_SECS` | KWS `2.0`/`0.15`, VAD `0.5`/`1200`ms silence, max `15`s utterance |
 | **LLM & Context** | `DASHSCOPE_API_KEY`, `DASHSCOPE_CHAT_MODEL`, `TS_LLM_ENABLE_SEARCH`, `TS_CONTEXT_WINDOW_SECS`, `TS_CONTEXT_MAX_TURNS`, `TS_CONTEXT_MAX_TOKENS` | `qwen3.8-omni-flash`, `900`s idle window, `20` turns, `16000` tokens |
 | **TTS & Voice Clone** | `DASHSCOPE_TTS_MODEL`, `DASHSCOPE_TTS_VOICE`, `DASHSCOPE_TTS_SAMPLE_RATE`, `TS_VOICE_CLONE_ENABLED`, `TS_VOICE_CLONE_MODEL`, `DASHSCOPE_VOICE_ENROLLMENT_URL` | `cosyvoice-v2` (`longxiaochun_v2`, `48000` Hz), clone model `cosyvoice-v3-flash` |
+| **Channel Audio History** | `TS_CHANNEL_HISTORY_ENABLED`, `TS_CHANNEL_HISTORY_SECS` | `true`, `60`s rolling window (`10..=120`s, RAM-only) |
 | **Storage (Redis)** | `TS_REMINDER_STORE`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto` (`redis` if `REDIS_HOST` set, else memory), DB `3`, prefix `ts_voice_agent` |
 | **Web Console** | `TS_WEB_ENABLED`, `TS_WEB_LISTEN`, `TS_WEB_PORT`, `TS_WEB_TOKEN` | `true`, `127.0.0.1:8095` (Docker exposes loopback `8095`), optional Bearer auth |
 | **Diagnostics** | `TS_ECHO_MODE`, `TS_LOG_TS_COMMANDS`, `ORT_NUM_THREADS`, `OMP_NUM_THREADS` | `false`, single-threaded ORT/OMP (`1`) |
@@ -189,7 +192,7 @@ Configuration loads with precedence **`Environment Variables > TOML file (--conf
 
 ## Privacy & Security
 
-- **RAM-Only Rolling Speech Buffer**: When `TS_VOICE_CLONE_ENABLED=true`, decoded channel speech (>= `0.012` RMS) is held only in a bounded 15-second in-memory ring buffer for up to 8 recent speakers (~3.84 MB total). Audio is **never written to disk or Redis**, is dropped when a user leaves server view or stays idle for 30 minutes or on disconnect, and is sent to DashScope **only** when someone triggers cloning.
+- **RAM-Only Rolling Speech & Channel History Buffers**: Both `RollingSpeechBank` (per-speaker ~3.84 MB cap) and `ChannelAudioHistory` (60s mixed timeline ~1.92 MB, excluding TS3 whispers) stay strictly in memory, are **never written to disk or Redis**, are cleared on disconnect or when toggled off, and are sent to DashScope **only** when someone triggers voice cloning or asks the AI to recall recent channel discussion.
 - **No Unauthenticated Public Exposure by Default**: [docker-compose.yml](docker-compose.yml) binds port `8095` strictly to `127.0.0.1`. Use Tailscale Serve or an authenticated reverse proxy alongside `TS_WEB_TOKEN` for remote access.
 - See [SECURITY.md](SECURITY.md) for vulnerability reporting and credential hygiene.
 

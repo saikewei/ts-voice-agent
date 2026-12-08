@@ -1094,6 +1094,7 @@
                   <button type="button" class="quick-pill" data-prompt="频道里现在有谁？">频道里有谁</button>
                   <button type="button" class="quick-pill" data-prompt="今天北京天气怎么样？">查天气</button>
                   <button type="button" class="quick-pill" data-prompt="5分钟后提醒我喝水">5分后提醒喝水</button>
+                  <button type="button" class="quick-pill" data-prompt="我们刚刚在聊什么？你怎么看？">回顾刚才讨论</button>
                   <button type="button" class="quick-pill" data-prompt="用当前可用音色表演一段简短搞笑的双人对口相声">双人相声小剧场</button>
                 </div>
               </div>
@@ -1402,6 +1403,7 @@
         { key: "chime_on_whisper", label: "私聊提示音", desc: "收到私聊消息触发时播放提示音" },
         { key: "llm_enable_search", label: "AI 联网搜索", desc: "允许大模型检索实时天气与网络资讯" },
         { key: "voice_clone_enabled", label: "声音复刻缓存", desc: "本地内存滚动保留最近 15 秒语音以便成员 #clone 复刻" },
+        { key: "channel_history_enabled", label: "频道讨论回溯缓存", desc: "本地内存滚动保留最近 60 秒频道讨论，供 AI 按需回听评价" },
         { key: "echo_mode", label: "本地回声测试", desc: "调试模式：录音后直接复读播放而不走 AI", warn: true }
       ];
 
@@ -1558,6 +1560,7 @@
 
             const desc = document.createElement("div");
             desc.className = "switch-desc";
+            desc.id = "sw-desc-" + def.key;
             desc.textContent = def.desc;
 
             info.appendChild(title);
@@ -1831,6 +1834,22 @@
         $("kpi-rss").textContent = formatRss(data.rss_kb) + " · 解码器 " + Number(data.active_decoders || 0);
 
         renderSwitches(data.switches);
+        const ch = data.channel_history;
+        const chDescEl = $("sw-desc-channel_history_enabled");
+        if (ch && chDescEl) {
+          const maxSecs = Number(ch.max_secs || 60);
+          if (!ch.enabled) {
+            chDescEl.textContent = "已关闭，关闭时自动清空本地讨论录音缓存";
+          } else if (Number(ch.buffered_speech_secs || 0) > 0) {
+            const spk = Array.isArray(ch.recent_speakers) && ch.recent_speakers.length > 0
+              ? "（" + ch.recent_speakers.join("、") + "）"
+              : "";
+            chDescEl.textContent =
+              "最近 " + maxSecs + "s 缓存 · 有效发言 " + Number(ch.buffered_speech_secs).toFixed(1) + "s" + spk;
+          } else {
+            chDescEl.textContent = "最近 " + maxSecs + "s 缓存 · 当前暂无发言录音";
+          }
+        }
         renderContext(data.context);
         renderTimeline(data.recent_turns);
       }

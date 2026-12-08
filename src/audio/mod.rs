@@ -1,5 +1,6 @@
 pub mod chime;
 pub mod codec;
+pub mod history;
 pub mod kws;
 pub mod perception;
 pub mod playback;

@@ -8,6 +8,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use crate::audio::history::ChannelAudioHistory;
+use crate::audio::wav::pcm16_to_wav_data_uri;
+use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 use crate::reminder::{beijing_now, parse_due_time_cst, ReminderStore};
 use crate::state::ChannelClientInfo;
@@ -32,6 +35,8 @@ pub struct TurnMetadata {
     pub channel_clients: Vec<ChannelClientInfo>,
     pub bot_nickname: String,
     pub enable_search: bool,
+    pub channel_history_enabled: bool,
+    pub history_cutoff_at: Option<Instant>,
 }
 
 /// Completed LLM turn summary.
@@ -430,6 +435,7 @@ pub struct LlmClient {
     enable_thinking: bool,
     reminders: Arc<dyn ReminderStore>,
     voice_manager: Arc<VoiceManager>,
+    channel_history: Arc<ChannelAudioHistory>,
 }
 
 impl LlmClient {
@@ -437,6 +443,7 @@ impl LlmClient {
         cfg: &Config,
         reminders: Arc<dyn ReminderStore>,
         voice_manager: Arc<VoiceManager>,
+        channel_history: Arc<ChannelAudioHistory>,
     ) -> Result<Option<Self>> {
         let Some(api_key) = cfg.dashscope_api_key.clone() else {
             tracing::warn!("DASHSCOPE_API_KEY is unset; LLM brain disabled until configured");
@@ -456,6 +463,7 @@ impl LlmClient {
             enable_thinking: cfg.llm_enable_thinking,
             reminders,
             voice_manager,
+            channel_history,
         }))
     }
 
@@ -500,7 +508,7 @@ impl LlmClient {
         let mut instructions = format!(
             "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；严禁未调用工具就口头假装操作成功；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
+             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻、频道最近录音或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；当用户询问或提及频道里刚才聊的内容（如“我们刚刚在聊什么”“刚才谁说了什么”“你怎么看刚才的讨论”“接着刚才的话题聊聊”等需要了解近期频道对话的场景）时，必须调用 read_recent_channel_audio 工具听取近期录音后再回答；严禁未调用工具就口头假装操作成功或凭空猜测大家聊过什么；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
              2. 单轮临时用某个音色说话与自由多音色切换：日常普通问答不要输出任何 <voice:...> 标签，保持 1 到 3 句简洁口语；当用户要求仅在本轮用某人声音说话（如“用张三的声音夸我一句”），或要求表演双人对口相声、频道小剧场、多角色演绎、旁白加角色模仿时，不要调用工具，直接在口语台词前插入 <voice:音色名>（如 <voice:张三>你这把操作有点下饭。<voice:李四>那必须的！<voice:default>我来当裁判）。标签内必须填“可用音色”里的精确名字（不要写 [来自...]）或 default，且 > 后不要加冒号，一般 1 到 8 句对白即可。\n\
              3. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼，除 <voice:...> 和末尾 <memo>...</memo> 标签外，禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
              4. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
@@ -540,7 +548,7 @@ impl LlmClient {
             }),
         };
 
-        let tools = build_responses_tools(meta.enable_search);
+        let tools = build_responses_tools(meta.enable_search, self.channel_history.max_secs());
         let mut current_prev_id = session.previous_response_id;
         let mut current_input = vec![user_item];
         let mut tools_used = Vec::new();
@@ -656,28 +664,36 @@ impl LlmClient {
 
             notify_tool();
 
-            let mut next_outputs = Vec::with_capacity(round_res.function_calls.len() * 2);
+            let mut next_outputs = Vec::with_capacity(round_res.function_calls.len() * 2 + 1);
+            let mut extra_user_items = Vec::new();
             let can_chain_prev = round_res.response_id.is_some();
             for fc in round_res.function_calls {
                 tools_used.push(fc.name.clone());
-                let result_json = match fc.name.as_str() {
+                let (result_json, attached_item) = match fc.name.as_str() {
                     "clear_conversation" => {
                         cleared_context = true;
-                        json!({ "ok": true, "cleared": true }).to_string()
+                        (json!({ "ok": true, "cleared": true }).to_string(), None)
                     }
-                    "create_reminder" | "list_reminders" | "cancel_reminder" => {
+                    "create_reminder" | "list_reminders" | "cancel_reminder" => (
                         execute_reminder_tool(
                             &self.reminders,
                             &meta.speaker,
                             &fc.name,
                             &fc.arguments,
                         )
-                        .await
+                        .await,
+                        None,
+                    ),
+                    "read_recent_channel_audio" => {
+                        let out =
+                            execute_channel_audio_tool(&self.channel_history, &meta, &fc.arguments);
+                        (out.output_json, out.attached_user_item)
                     }
-                    _ => {
+                    _ => (
                         execute_voice_tool(&self.voice_manager, &meta, &fc.name, &fc.arguments)
-                            .await
-                    }
+                            .await,
+                        None,
+                    ),
                 };
                 tracing::info!(tool = %fc.name, result = %result_json, "executed LLM function tool");
                 if !can_chain_prev {
@@ -693,7 +709,11 @@ impl LlmClient {
                     "call_id": fc.call_id,
                     "output": result_json
                 }));
+                if let Some(item) = attached_item {
+                    extra_user_items.push(item);
+                }
             }
+            next_outputs.extend(extra_user_items);
 
             if let Some(prev) = round_res.response_id {
                 current_prev_id = Some(prev);
@@ -1103,8 +1123,8 @@ struct FunctionCallItem {
     arguments: String,
 }
 
-fn build_responses_tools(include_web_search: bool) -> Value {
-    let mut tools = Vec::with_capacity(9);
+fn build_responses_tools(include_web_search: bool, max_history_secs: u64) -> Value {
+    let mut tools = Vec::with_capacity(10);
     if include_web_search {
         tools.push(json!({ "type": "web_search" }));
     }
@@ -1221,8 +1241,106 @@ fn build_responses_tools(include_web_search: bool) -> Value {
             "required": ["voice_name"]
         }
     }));
+    tools.push(json!({
+        "type": "function",
+        "name": "read_recent_channel_audio",
+        "description": format!(
+            "读取语音频道最近10到{max_history_secs}秒的多人讨论录音及发言人时间轴。每当用户询问“我们刚刚在聊什么”“刚才谁说了啥”，或者要求你对刚才的讨论发表看法、总结、评价或接着刚才聊的话题继续对话时使用。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "seconds": {
+                    "type": "integer",
+                    "description": format!("要读取最近多少秒的频道录音（默认 {max_history_secs}，范围 10~{max_history_secs}）")
+                }
+            }
+        }
+    }));
 
     Value::Array(tools)
+}
+
+struct ChannelAudioToolOutcome {
+    output_json: String,
+    attached_user_item: Option<Value>,
+}
+
+fn execute_channel_audio_tool(
+    history: &Arc<ChannelAudioHistory>,
+    meta: &TurnMetadata,
+    raw_args: &str,
+) -> ChannelAudioToolOutcome {
+    if !meta.channel_history_enabled {
+        return ChannelAudioToolOutcome {
+            output_json: json!({
+                "ok": false,
+                "disabled": true,
+                "message": "频道讨论回溯缓存当前已关闭，可在控制台实时开关中开启。"
+            })
+            .to_string(),
+            attached_user_item: None,
+        };
+    }
+
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    let requested_secs = args.get("seconds").and_then(Value::as_u64);
+    let Some(exported) =
+        history.export_recent(requested_secs, meta.history_cutoff_at, Instant::now())
+    else {
+        return ChannelAudioToolOutcome {
+            output_json: json!({
+                "ok": false,
+                "empty": true,
+                "message": "最近这段时间频道里没有录到有效发言。"
+            })
+            .to_string(),
+            attached_user_item: None,
+        };
+    };
+
+    let data_uri = pcm16_to_wav_data_uri(&exported.pcm_16k, DECODE_SAMPLE_RATE as u32);
+    let timeline_summary = if exported.timeline.is_empty() {
+        "暂无精确发言人分段".to_string()
+    } else {
+        exported
+            .timeline
+            .iter()
+            .map(|seg| format!("{} {}", seg.range, seg.speaker))
+            .collect::<Vec<_>>()
+            .join("；")
+    };
+    let header_text = format!(
+        "[频道近期讨论录音回放：窗口{}秒，压缩后实际有效音频{}秒 | 发言人时间轴：{}]",
+        exported.window_secs, exported.exported_duration_secs, timeline_summary
+    );
+
+    ChannelAudioToolOutcome {
+        output_json: json!({
+            "ok": true,
+            "window_secs": exported.window_secs,
+            "original_span_secs": exported.original_span_secs,
+            "exported_duration_secs": exported.exported_duration_secs,
+            "speakers": exported.speakers,
+            "timeline": exported.timeline,
+            "note": "近期频道录音已作为紧随其后的 input_audio 提供，请直接聆听并结合发言人时间轴回答用户。"
+        })
+        .to_string(),
+        attached_user_item: Some(json!({
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": header_text
+                },
+                {
+                    "type": "input_audio",
+                    "audio_url": data_uri,
+                    "format": "wav"
+                }
+            ]
+        })),
+    }
 }
 
 async fn execute_reminder_tool(
@@ -1555,18 +1673,19 @@ mod tests {
     #[test]
     fn responses_request_body_includes_previous_id_and_store() {
         let input = vec![json!({ "role": "user", "content": "hi" })];
-        let tools_with_search = build_responses_tools(true);
+        let tools_with_search = build_responses_tools(true, 60);
         let arr = tools_with_search.as_array().expect("tools array");
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 10);
         assert_eq!(arr[0]["type"], "web_search");
         assert_eq!(arr[1]["type"], "function");
         assert_eq!(arr[1]["name"], "create_reminder");
         assert_eq!(arr[4]["name"], "clear_conversation");
         assert_eq!(arr[5]["name"], "clone_voice");
         assert_eq!(arr[8]["name"], "delete_voice");
+        assert_eq!(arr[9]["name"], "read_recent_channel_audio");
 
-        let tools_without_search = build_responses_tools(false);
-        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(8));
+        let tools_without_search = build_responses_tools(false, 60);
+        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(9));
 
         let stateful = build_responses_request_body(
             "qwen3.8-omni-flash",
@@ -1670,9 +1789,14 @@ mod tests {
             )
             .expect("VoiceManager::from_config"),
         );
-        let llm = LlmClient::new(&cfg, Arc::clone(&store), voice_manager)
-            .expect("LlmClient::new")
-            .expect("DASHSCOPE_API_KEY must be set in .env for live test");
+        let llm = LlmClient::new(
+            &cfg,
+            Arc::clone(&store),
+            voice_manager,
+            Arc::new(ChannelAudioHistory::default()),
+        )
+        .expect("LlmClient::new")
+        .expect("DASHSCOPE_API_KEY must be set in .env for live test");
         let tts = CosyVoiceTts::new(&cfg).expect("CosyVoiceTts must be configured");
 
         let meta = TurnMetadata {
@@ -1682,6 +1806,8 @@ mod tests {
             channel_clients: Vec::new(),
             bot_nickname: cfg.nickname.clone(),
             enable_search: true,
+            channel_history_enabled: true,
+            history_cutoff_at: None,
         };
         let mut session = SessionContext::new(900, 20, 16_000);
         let mut failures: Vec<String> = Vec::new();
@@ -1961,9 +2087,14 @@ mod tests {
             .expect("VoiceManager::from_config"),
         );
         let vm_handle = Arc::clone(&voice_manager);
-        let llm = LlmClient::new(&cfg, reminder_store, voice_manager)
-            .expect("LlmClient::new")
-            .expect("DASHSCOPE_API_KEY must be set in .env for live test");
+        let llm = LlmClient::new(
+            &cfg,
+            reminder_store,
+            voice_manager,
+            Arc::new(ChannelAudioHistory::default()),
+        )
+        .expect("LlmClient::new")
+        .expect("DASHSCOPE_API_KEY must be set in .env for live test");
 
         let cases = [
             "让老王和张三说一段吐槽打游戏连跪的对口相声",
@@ -1989,6 +2120,8 @@ mod tests {
                     channel_clients: Vec::new(),
                     bot_nickname: cfg.nickname.clone(),
                     enable_search: false,
+                    channel_history_enabled: true,
+                    history_cutoff_at: None,
                 };
 
                 let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2149,6 +2282,307 @@ mod tests {
         assert!(
             failures.is_empty(),
             "live multi-voice probe failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn channel_audio_tool_handles_disabled_empty_and_populated_history() {
+        let hist = Arc::new(ChannelAudioHistory::with_epoch_ago(
+            60,
+            Duration::from_secs(10),
+        ));
+        let mut meta = TurnMetadata {
+            speaker: "Tester".to_string(),
+            speaker_id: None,
+            channel_members: vec!["张三".to_string(), "李四".to_string()],
+            channel_clients: Vec::new(),
+            bot_nickname: "小爱同学".to_string(),
+            enable_search: false,
+            channel_history_enabled: false,
+            history_cutoff_at: None,
+        };
+
+        // 1. Disabled switch -> graceful message, no audio item
+        let disabled_out = execute_channel_audio_tool(&hist, &meta, "{}");
+        assert!(disabled_out.output_json.contains("\"disabled\":true"));
+        assert!(disabled_out.attached_user_item.is_none());
+
+        // 2. Enabled but empty -> empty notice
+        meta.channel_history_enabled = true;
+        let empty_out = execute_channel_audio_tool(&hist, &meta, r#"{"seconds":30}"#);
+        assert!(empty_out.output_json.contains("\"empty\":true"));
+        assert!(empty_out.attached_user_item.is_none());
+
+        // 3. Populated history -> WAV user item + timeline JSON
+        let t0 = Instant::now() - Duration::from_secs(4);
+        let speech: Vec<i16> = (0..320)
+            .map(|i| ((i as f32 / 16_000.0 * 440.0 * std::f32::consts::TAU).sin() * 5_000.0) as i16)
+            .collect();
+        for step in 0..50 {
+            hist.push_pcm(
+                1,
+                Some("张三"),
+                &speech,
+                t0 + Duration::from_millis((step + 1) * 20),
+            );
+        }
+        let populated = execute_channel_audio_tool(&hist, &meta, r#"{"seconds":30}"#);
+        assert!(populated.output_json.contains("\"ok\":true"));
+        assert!(populated.output_json.contains("张三"));
+        let attached = populated.attached_user_item.expect("attached audio item");
+        assert_eq!(attached["role"], "user");
+        assert_eq!(attached["content"][1]["type"], "input_audio");
+        assert!(attached["content"][1]["audio_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("data:audio/wav;base64,")));
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live DashScope Responses & CosyVoice APIs to verify read_recent_channel_audio tool"]
+    async fn live_dashscope_channel_audio_tool_roundtrip() {
+        use crate::config::Config;
+        use crate::state::RuntimeSwitches;
+        use crate::tts::cosyvoice::CosyVoiceTts;
+        use crate::tts::TtsProvider;
+        use crate::voice::{MemoryVoiceStore, RollingSpeechBank};
+
+        fn resample_to_16k(input: &[i16], src_rate: u32) -> Vec<i16> {
+            if src_rate == 16_000 || input.is_empty() {
+                return input.to_vec();
+            }
+            let out_len = ((input.len() as u64 * 16_000) / src_rate as u64).max(1) as usize;
+            let ratio = src_rate as f64 / 16_000.0;
+            (0..out_len)
+                .map(|i| {
+                    let pos = i as f64 * ratio;
+                    let idx = (pos.floor() as usize).min(input.len() - 1);
+                    let next = (idx + 1).min(input.len() - 1);
+                    let frac = pos - idx as f64;
+                    let v = input[idx] as f64 * (1.0 - frac) + input[next] as f64 * frac;
+                    v.round().clamp(-32768.0, 32767.0) as i16
+                })
+                .collect()
+        }
+
+        async fn synth_16k(tts: &CosyVoiceTts, text: &str) -> Vec<i16> {
+            let (tx, mut rx) = mpsc::channel::<Vec<i16>>(128);
+            let collector = tokio::spawn(async move {
+                let mut pcm = Vec::new();
+                while let Some(chunk) = rx.recv().await {
+                    pcm.extend_from_slice(&chunk);
+                }
+                pcm
+            });
+            tts.synthesize_text_with_voice(text, tx, None)
+                .await
+                .expect("CosyVoice synthesize");
+            let raw = collector.await.expect("collector join");
+            resample_to_16k(&raw, tts.sample_rate())
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cfg = Config::load(None).expect("Config::load should succeed");
+        let tts = CosyVoiceTts::new(&cfg).expect("CosyVoiceTts must be configured");
+
+        let clip_zs = synth_16k(&tts, "我今晚特别想吃海底捞火锅，毛肚和虾滑必须点。").await;
+        let clip_ls = synth_16k(&tts, "我觉得去吃炭火烤肉更划算，上次那家牛五花太香了。").await;
+        assert!(clip_zs.len() >= 16_000 && clip_ls.len() >= 16_000);
+
+        let total_secs = (clip_zs.len() + clip_ls.len()) as u64 / 16_000 + 6;
+        let history = Arc::new(ChannelAudioHistory::with_epoch_ago(
+            60,
+            Duration::from_secs(total_secs),
+        ));
+        let t_base = Instant::now() - Duration::from_secs(total_secs - 1);
+        let mut cursor_ms = 0_u64;
+        for frame in clip_zs.chunks(320) {
+            cursor_ms += 20;
+            history.push_pcm(
+                1,
+                Some("张三"),
+                frame,
+                t_base + Duration::from_millis(cursor_ms),
+            );
+        }
+        cursor_ms += 2_500;
+        for frame in clip_ls.chunks(320) {
+            cursor_ms += 20;
+            history.push_pcm(
+                2,
+                Some("李四"),
+                frame,
+                t_base + Duration::from_millis(cursor_ms),
+            );
+        }
+
+        let reminder_store: Arc<dyn ReminderStore> = Arc::new(MemoryReminderStore::default());
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::new(RuntimeSwitches::from_config(&cfg)),
+            )
+            .expect("VoiceManager::from_config"),
+        );
+        let llm = LlmClient::new(&cfg, reminder_store, voice_manager, history)
+            .expect("LlmClient::new")
+            .expect("DASHSCOPE_API_KEY must be set in .env");
+
+        let meta = TurnMetadata {
+            speaker: "王五".to_string(),
+            speaker_id: None,
+            channel_members: vec!["张三".to_string(), "李四".to_string(), "王五".to_string()],
+            channel_clients: Vec::new(),
+            bot_nickname: cfg.nickname.clone(),
+            enable_search: false,
+            channel_history_enabled: true,
+            history_cutoff_at: None,
+        };
+
+        let mut failures = Vec::new();
+
+        // Case 1: Open recall question ("我们刚刚在聊什么？")
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        match llm
+            .run_turn(
+                TurnInput::Text("我们刚刚在聊什么？".to_string()),
+                meta.clone(),
+                SessionHandle::default(),
+                tx1,
+                || {},
+            )
+            .await
+        {
+            Ok(out1) => {
+                while rx1.recv().await.is_some() {}
+                println!(
+                    "[case 1] tools={:?} reply={}",
+                    out1.tools_used, out1.spoken_reply
+                );
+                if !out1
+                    .tools_used
+                    .iter()
+                    .any(|t| t == "read_recent_channel_audio")
+                {
+                    failures.push(format!("case 1 missed tool call: {:?}", out1.tools_used));
+                }
+                if !(out1.spoken_reply.contains("火锅") || out1.spoken_reply.contains("海底捞"))
+                    || !out1.spoken_reply.contains("烤肉")
+                {
+                    failures.push(format!("case 1 missed audio topic: {}", out1.spoken_reply));
+                }
+            }
+            Err(err) => failures.push(format!("case 1 failed: {err}")),
+        }
+
+        // Case 2 + Case 3: Discussion commentary + stateful follow-up
+        let mut session = SessionContext::new(900, 20, 16_000);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let h2 = session.prepare_turn(Instant::now());
+        match llm
+            .run_turn(
+                TurnInput::Text("你怎么看刚才张三和李四聊的，给个建议".to_string()),
+                meta.clone(),
+                h2,
+                tx2,
+                || {},
+            )
+            .await
+        {
+            Ok(out2) => {
+                while rx2.recv().await.is_some() {}
+                println!(
+                    "[case 2] tools={:?} reply={}",
+                    out2.tools_used, out2.spoken_reply
+                );
+                if !out2
+                    .tools_used
+                    .iter()
+                    .any(|t| t == "read_recent_channel_audio")
+                {
+                    failures.push(format!("case 2 missed tool call: {:?}", out2.tools_used));
+                }
+                if !(out2.spoken_reply.contains("火锅")
+                    || out2.spoken_reply.contains("海底捞")
+                    || out2.spoken_reply.contains("烤肉"))
+                {
+                    failures.push(format!(
+                        "case 2 missed audio content: {}",
+                        out2.spoken_reply
+                    ));
+                }
+                session.record_turn(out2.response_id, out2.input_tokens, out2.cleared_context);
+
+                let (tx3, mut rx3) = mpsc::unbounded_channel();
+                let h3 = session.prepare_turn(Instant::now());
+                match llm
+                    .run_turn(
+                        TurnInput::Text("那张三刚才说想吃什么来着？".to_string()),
+                        meta.clone(),
+                        h3,
+                        tx3,
+                        || {},
+                    )
+                    .await
+                {
+                    Ok(out3) => {
+                        while rx3.recv().await.is_some() {}
+                        println!(
+                            "[case 3] tools={:?} reply={}",
+                            out3.tools_used, out3.spoken_reply
+                        );
+                        if !(out3.spoken_reply.contains("火锅")
+                            || out3.spoken_reply.contains("海底捞"))
+                        {
+                            failures.push(format!(
+                                "case 3 missed stateful audio recall: {}",
+                                out3.spoken_reply
+                            ));
+                        }
+                    }
+                    Err(err) => failures.push(format!("case 3 failed: {err}")),
+                }
+            }
+            Err(err) => failures.push(format!("case 2 failed: {err}")),
+        }
+
+        // Case 4: Unrelated standalone question must NOT trigger read_recent_channel_audio
+        let (tx4, mut rx4) = mpsc::unbounded_channel();
+        match llm
+            .run_turn(
+                TurnInput::Text("1加1等于几，直接说答案".to_string()),
+                meta,
+                SessionHandle::default(),
+                tx4,
+                || {},
+            )
+            .await
+        {
+            Ok(out4) => {
+                while rx4.recv().await.is_some() {}
+                println!(
+                    "[case 4] tools={:?} reply={}",
+                    out4.tools_used, out4.spoken_reply
+                );
+                if out4
+                    .tools_used
+                    .iter()
+                    .any(|t| t == "read_recent_channel_audio")
+                {
+                    failures.push(format!(
+                        "case 4 false-positive tool call: {:?}",
+                        out4.tools_used
+                    ));
+                }
+            }
+            Err(err) => failures.push(format!("case 4 failed: {err}")),
+        }
+
+        assert!(
+            failures.is_empty(),
+            "live channel audio tool probe failures:\n{}",
             failures.join("\n")
         );
     }

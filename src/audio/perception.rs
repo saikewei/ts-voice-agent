@@ -11,6 +11,7 @@ use tsclientlib::ClientId;
 use tsproto_packets::packets::CodecType;
 
 use super::codec::OpusDecoder16k;
+use super::history::ChannelAudioHistory;
 use super::kws::{KwsEngine, VadEngine, KWS_TAIL_PADDING_SAMPLES};
 use super::{DECODE_SAMPLE_RATE, FRAME_SAMPLES_16K};
 use crate::config::Config;
@@ -62,6 +63,7 @@ pub enum PerceptionEvent {
         keyword: Option<String>,
         pcm_16k: Vec<i16>,
         duration_ms: usize,
+        started_at: Instant,
     },
     RecordingCancelled {
         client_id: ClientId,
@@ -82,6 +84,7 @@ impl PerceptionHandle {
         active_decoders: Arc<AtomicUsize>,
         playback_is_playing: Arc<AtomicBool>,
         rolling_bank: Arc<RollingSpeechBank>,
+        channel_history: Arc<ChannelAudioHistory>,
     ) -> Result<(Self, tokio_mpsc::UnboundedReceiver<PerceptionEvent>)> {
         let kws = Some(KwsEngine::load(cfg)?);
         let vad = VadEngine::load(cfg)?;
@@ -101,6 +104,7 @@ impl PerceptionHandle {
                     vad,
                     playback_is_playing,
                     rolling_bank,
+                    channel_history,
                     in_rx,
                     out_tx,
                 );
@@ -191,6 +195,7 @@ struct WorkerState {
     vad: VadEngine,
     playback_is_playing: Arc<AtomicBool>,
     rolling_bank: Arc<RollingSpeechBank>,
+    channel_history: Arc<ChannelAudioHistory>,
     slots: HashMap<ClientId, SpeakerSlot>,
     recording: Option<RecordingSession>,
     last_reload_check: Instant,
@@ -208,6 +213,7 @@ fn run_worker(
     vad: VadEngine,
     playback_is_playing: Arc<AtomicBool>,
     rolling_bank: Arc<RollingSpeechBank>,
+    channel_history: Arc<ChannelAudioHistory>,
     in_rx: std_mpsc::Receiver<PerceptionInput>,
     out_tx: tokio_mpsc::UnboundedSender<PerceptionEvent>,
 ) {
@@ -219,6 +225,7 @@ fn run_worker(
         vad,
         playback_is_playing,
         rolling_bank,
+        channel_history,
         slots: HashMap::new(),
         recording: None,
         last_reload_check: Instant::now(),
@@ -242,6 +249,7 @@ fn run_worker(
                 state.recording = None;
                 state.vad.reset();
                 state.rolling_bank.clear();
+                state.channel_history.clear();
             }
             Ok(PerceptionInput::Packet {
                 client_id,
@@ -376,6 +384,16 @@ impl WorkerState {
 
         if decoded_pcm.is_empty() {
             return;
+        }
+
+        if !is_whisper
+            && self
+                .switches
+                .channel_history_enabled
+                .load(Ordering::Relaxed)
+        {
+            self.channel_history
+                .push_pcm(client_id.0, None, &decoded_pcm, now);
         }
 
         if self.switches.voice_clone_enabled.load(Ordering::Relaxed) {
@@ -660,6 +678,7 @@ impl WorkerState {
             keyword: rec.keyword,
             pcm_16k,
             duration_ms,
+            started_at: rec.started_at,
         });
     }
 }

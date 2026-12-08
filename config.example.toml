@@ -49,6 +49,8 @@ tts_rate = 1.0
 voice_clone_enabled = true
 voice_clone_model = "cosyvoice-v3-flash"
 dashscope_voice_enrollment_url = "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization"
+channel_history_enabled = true
+channel_history_secs = 60
 
 reminder_store = "auto"
 redis_port = 6379

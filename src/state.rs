@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::audio::history::ChannelAudioHistory;
 use crate::config::Config;
 use crate::llm::{ContextSnapshot, SessionContext};
 use crate::reminder::{format_cst, ReminderStore};
@@ -25,6 +26,7 @@ pub struct RuntimeSwitches {
     pub llm_enable_search: AtomicBool,
     pub echo_mode: AtomicBool,
     pub voice_clone_enabled: AtomicBool,
+    pub channel_history_enabled: AtomicBool,
 }
 
 impl RuntimeSwitches {
@@ -37,6 +39,7 @@ impl RuntimeSwitches {
             llm_enable_search: AtomicBool::new(cfg.llm_enable_search),
             echo_mode: AtomicBool::new(cfg.echo_mode),
             voice_clone_enabled: AtomicBool::new(cfg.voice_clone_enabled),
+            channel_history_enabled: AtomicBool::new(cfg.channel_history_enabled),
         }
     }
 
@@ -49,6 +52,7 @@ impl RuntimeSwitches {
             llm_enable_search: self.llm_enable_search.load(Ordering::Relaxed),
             echo_mode: self.echo_mode.load(Ordering::Relaxed),
             voice_clone_enabled: self.voice_clone_enabled.load(Ordering::Relaxed),
+            channel_history_enabled: self.channel_history_enabled.load(Ordering::Relaxed),
         }
     }
 
@@ -74,6 +78,9 @@ impl RuntimeSwitches {
         if let Some(v) = patch.voice_clone_enabled {
             self.voice_clone_enabled.store(v, Ordering::Relaxed);
         }
+        if let Some(v) = patch.channel_history_enabled {
+            self.channel_history_enabled.store(v, Ordering::Relaxed);
+        }
     }
 }
 
@@ -86,6 +93,7 @@ pub struct SwitchesSnapshot {
     pub llm_enable_search: bool,
     pub echo_mode: bool,
     pub voice_clone_enabled: bool,
+    pub channel_history_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -97,6 +105,7 @@ pub struct SwitchesPatch {
     pub llm_enable_search: Option<bool>,
     pub echo_mode: Option<bool>,
     pub voice_clone_enabled: Option<bool>,
+    pub channel_history_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -223,6 +232,7 @@ pub struct AppState {
     pub active_decoders: Arc<AtomicUsize>,
     pub reminders: Arc<dyn ReminderStore>,
     pub voice_manager: Arc<VoiceManager>,
+    pub channel_history: Arc<ChannelAudioHistory>,
     pub keywords_path: PathBuf,
     pub kws_model_dir: PathBuf,
     pub llm_configured: bool,
@@ -249,6 +259,7 @@ impl AppState {
         active_decoders: Arc<AtomicUsize>,
         reminders: Arc<dyn ReminderStore>,
         voice_manager: Arc<VoiceManager>,
+        channel_history: Arc<ChannelAudioHistory>,
         llm_configured: bool,
         tts_configured: bool,
         control_tx: mpsc::Sender<ControlCommand>,
@@ -259,6 +270,7 @@ impl AppState {
             active_decoders,
             reminders,
             voice_manager,
+            channel_history,
             keywords_path: cfg.kws_keywords_path.clone(),
             kws_model_dir: cfg.resolved_kws_model_dir(),
             llm_configured,

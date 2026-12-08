@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use axum::extract::{Path as AxumPath, Request, State};
@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::audio::history::ChannelHistorySnapshot;
 use crate::llm::ContextSnapshot;
 use crate::reminder::{beijing_now, parse_due_time_cst};
 use crate::state::{
@@ -154,12 +155,17 @@ struct StatusResponse {
     tts_voice: String,
     voice_clone_model: String,
     switches: SwitchesSnapshot,
+    channel_history: ChannelHistorySnapshot,
     context: ContextSnapshot,
     recent_turns: Vec<TurnRecord>,
 }
 
 async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
     let app = &state.app;
+    let switches = app.switches.snapshot();
+    let channel_history = app
+        .channel_history
+        .status_snapshot(switches.channel_history_enabled, Instant::now());
     Json(StatusResponse {
         connection: app.connection_snapshot(),
         channel_clients: app.channel_clients(),
@@ -178,7 +184,8 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
         tts_model: app.tts_model.clone(),
         tts_voice: app.tts_voice.clone(),
         voice_clone_model: app.voice_manager.clone_model.clone(),
-        switches: app.switches.snapshot(),
+        switches,
+        channel_history,
         context: app.context_snapshot(),
         recent_turns: app.recent_turns(),
     })
@@ -189,6 +196,9 @@ async fn post_switches(
     Json(patch): Json<SwitchesPatch>,
 ) -> Json<SwitchesSnapshot> {
     state.app.switches.apply_patch(&patch);
+    if patch.channel_history_enabled == Some(false) {
+        state.app.channel_history.clear();
+    }
     Json(state.app.switches.snapshot())
 }
 
@@ -841,6 +851,7 @@ mod tests {
     use tokio::sync::mpsc;
     use tower::ServiceExt;
 
+    use crate::audio::history::ChannelAudioHistory;
     use crate::config::Config;
     use crate::reminder::MemoryReminderStore;
     use crate::state::RuntimeSwitches;
@@ -869,6 +880,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             reminders,
             voice_manager,
+            Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
             true,
             true,
             ctrl_tx,
@@ -884,7 +896,11 @@ mod tests {
         let _ = fs::remove_dir_all(kw_path.parent().unwrap());
 
         let app_state = test_app_state(kw_path.clone());
-        let router = build_router(app_state, Some("secret-token".to_string()));
+        let speech = vec![5_000_i16; 16_000];
+        app_state
+            .channel_history
+            .push_pcm(1, Some("Tester"), &speech, Instant::now());
+        let router = build_router(app_state.clone(), Some("secret-token".to_string()));
 
         // Missing token -> 401
         let unauth_resp = router
@@ -912,8 +928,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_json["channel_history"]["max_secs"], 60);
+        assert!(ok_json["channel_history"]["buffered_speech_secs"]
+            .as_f64()
+            .is_some_and(|v| v > 0.0));
 
-        // Toggle switch -> 200
+        // Toggle switch -> 200 (turning channel_history_enabled off also clears buffer)
         let sw_resp = router
             .clone()
             .oneshot(
@@ -922,12 +946,18 @@ mod tests {
                     .uri("/api/switches")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"wake_kws_enabled":false}"#))
+                    .body(Body::from(
+                        r#"{"wake_kws_enabled":false,"channel_history_enabled":false}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(sw_resp.status(), StatusCode::OK);
+        assert!(app_state
+            .channel_history
+            .export_recent(None, None, Instant::now())
+            .is_none());
 
         // Create reminder -> 201
         let create_resp = router
@@ -1089,6 +1119,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             reminders,
             voice_manager,
+            Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
             true,
             true,
             ctrl_tx,
@@ -1210,6 +1241,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             reminders,
             voice_manager,
+            Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
             true,
             true,
             ctrl_tx,
