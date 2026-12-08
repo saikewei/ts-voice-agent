@@ -27,7 +27,7 @@ use crate::llm::{split_spoken_segments, LlmClient, SpokenSegment, TurnInput, Tur
 use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
 use crate::state::{
     validate_ts_nickname, AgentActivity, AppState, ChannelClientInfo, ControlCommand,
-    RuntimeSwitches,
+    IdentityUpdated, RedactedIdentity, RuntimeSwitches,
 };
 use crate::ts3::commands::{help_text, parse_chat_command, ChatCommand, ChatReplyTarget};
 use crate::ts3::identity as ts_identity;
@@ -107,6 +107,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let app_state = AppState::new(
         &cfg,
         uid,
+        identity.level(),
         Arc::clone(&switches),
         Arc::clone(&active_decoders),
         Arc::clone(&reminders),
@@ -150,12 +151,13 @@ pub async fn run(cfg: Config) -> Result<()> {
 
     let mut backoff_secs = cfg.reconnect_initial_secs;
 
-    loop {
+    'reconnect: loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
         let session_start = Instant::now();
+        let mut immediate_reconnect = false;
         match run_session(
             &cfg,
             &mut identity,
@@ -171,6 +173,9 @@ pub async fn run(cfg: Config) -> Result<()> {
         .await
         {
             Ok(SessionExit::Shutdown) => break,
+            Ok(SessionExit::ReconnectImmediate) => {
+                immediate_reconnect = true;
+            }
             Ok(SessionExit::Disconnected) => {
                 tracing::warn!("TS3 event stream ended, scheduling reconnect");
             }
@@ -185,21 +190,57 @@ pub async fn run(cfg: Config) -> Result<()> {
         while perception_rx.try_recv().is_ok() {}
         health::mark_disconnected(&cfg.health_file);
 
+        if immediate_reconnect {
+            backoff_secs = cfg.reconnect_initial_secs;
+            continue;
+        }
+
         // Reset backoff if the previous connection stayed healthy for at least 30 seconds.
         if session_start.elapsed() >= Duration::from_secs(30) {
             backoff_secs = cfg.reconnect_initial_secs;
         }
 
         tracing::info!(backoff_secs, "waiting before TS3 reconnect");
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
+        let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+        tokio::pin!(sleep);
+        let mut skip_backoff_growth = false;
+
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break 'reconnect;
+                    }
+                }
+                ctrl = control_rx.recv() => {
+                    match ctrl {
+                        Some(ControlCommand::UpdateIdentity { identity: new_id, reply }) => {
+                            if apply_identity_update(&cfg, &mut identity, &ai.state, new_id, reply) {
+                                backoff_secs = cfg.reconnect_initial_secs;
+                                skip_backoff_growth = true;
+                                break;
+                            }
+                        }
+                        Some(ControlCommand::SetNickname { reply, .. }) => {
+                            let _ = reply.send(Err("TS3 当前未连接，无法实时改名".to_string()));
+                        }
+                        Some(ControlCommand::ClearContext) => {
+                            ai.state
+                                .context
+                                .lock()
+                                .expect("context lock poisoned")
+                                .clear();
+                            tracing::info!("cleared conversation session context");
+                        }
+                        Some(_) | None => {}
+                    }
                 }
             }
         }
-        backoff_secs = (backoff_secs * 2).min(cfg.reconnect_max_secs);
+        if !skip_backoff_growth {
+            backoff_secs = (backoff_secs * 2).min(cfg.reconnect_max_secs);
+        }
     }
 
     if let Some(wh) = web_handle {
@@ -216,6 +257,54 @@ pub async fn run(cfg: Config) -> Result<()> {
 enum SessionExit {
     Shutdown,
     Disconnected,
+    ReconnectImmediate,
+}
+
+fn apply_identity_update(
+    cfg: &Config,
+    identity: &mut Identity,
+    state: &AppState,
+    new_identity: RedactedIdentity,
+    reply: oneshot::Sender<std::result::Result<IdentityUpdated, String>>,
+) -> bool {
+    let candidate = new_identity.into_inner();
+    if let Err(err) = ts_identity::save(&cfg.identity_path, &candidate) {
+        tracing::error!(
+            path = %cfg.identity_path.display(),
+            error = %err,
+            "failed to save updated TS3 identity"
+        );
+        let _ = reply.send(Err(format!("保存 TS3 身份文件失败：{err}")));
+        return false;
+    }
+
+    *identity = candidate;
+    let uid = ts_identity::uid_string(identity);
+    let security_level = identity.level();
+    state.set_identity(uid.clone(), security_level);
+    tracing::info!(
+        uid = %uid,
+        level = security_level,
+        path = %cfg.identity_path.display(),
+        "updated TS3 identity via Web console, scheduling immediate reconnect"
+    );
+    let _ = reply.send(Ok(IdentityUpdated {
+        uid,
+        security_level,
+    }));
+    true
+}
+
+async fn disconnect_and_drain(con: &mut Connection) {
+    if let Err(err) = con.disconnect(DisconnectOptions::new()) {
+        tracing::warn!(error = %err, "failed to send TS3 disconnect packet");
+    } else {
+        let _ = tokio::time::timeout(
+            DISCONNECT_DRAIN_TIMEOUT,
+            con.events().for_each(|_| future::ready(())),
+        )
+        .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,7 +343,8 @@ async fn run_session(
 
     tracing::info!(
         address = %cfg.server_address,
-        nickname = %cfg.nickname,
+        nickname = %ai.state.nickname(),
+        uid = %ts_identity::uid_string(identity),
         llm_configured = ai.llm.is_some(),
         tts_configured = ai.tts.is_some(),
         reminder_backend = ai.state.reminders.backend_name(),
@@ -316,15 +406,7 @@ async fn run_session(
                 tracing::info!("shutdown signal received, disconnecting from TS3");
                 abort_active_turn(&mut active_turn);
                 playback.stop();
-                if let Err(err) = con.disconnect(DisconnectOptions::new()) {
-                    tracing::warn!(error = %err, "failed to send TS3 disconnect packet");
-                } else {
-                    let _ = tokio::time::timeout(
-                        DISCONNECT_DRAIN_TIMEOUT,
-                        con.events().for_each(|_| future::ready(())),
-                    )
-                    .await;
-                }
+                disconnect_and_drain(&mut con).await;
                 break Ok(SessionExit::Shutdown);
             }
             Action::Outbound(Some(pkt)) => {
@@ -462,6 +544,17 @@ async fn run_session(
                         NickChangeReply::Web(reply),
                     );
                 }
+                ControlCommand::UpdateIdentity {
+                    identity: new_id,
+                    reply,
+                } => {
+                    if apply_identity_update(cfg, identity, &ai.state, new_id, reply) {
+                        abort_active_turn(&mut active_turn);
+                        playback.stop();
+                        disconnect_and_drain(&mut con).await;
+                        break Ok(SessionExit::ReconnectImmediate);
+                    }
+                }
                 ControlCommand::CompactContext => {
                     maybe_spawn_compaction(ai, true);
                 }
@@ -576,6 +669,8 @@ async fn run_session(
                 StreamItem::IdentityLevelIncreased => {
                     if let Some(updated) = con.get_options().get_identity() {
                         *identity = updated.clone();
+                        ai.state
+                            .set_identity(ts_identity::uid_string(identity), identity.level());
                         if let Err(err) = ts_identity::save(&cfg.identity_path, identity) {
                             tracing::warn!(error = %err, "failed to persist upgraded TS3 identity");
                         } else {

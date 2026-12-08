@@ -21,7 +21,7 @@ An ultra-low-memory resident **TeamSpeak 3** voice AI assistant written in Rust.
 - **Streaming Neural TTS (`cosyvoice-v2` / `cosyvoice-v3-flash`)**: Streams sentences token-by-token over DashScope CosyVoice WebSocket and dynamically switches model/voice per turn—or seamlessly mid-reply using inline `<voice:alias>` / `<voice:default>` tags for two-person crosstalk and mini-theater skits.
 - **Multi-User Voice Cloning (`cosyvoice-v3-flash`)**: Keeps an in-RAM 15-second rolling speech ring buffer per active speaker (up to 8 LRU speakers, ~3.84 MB cap). Anyone in the TS3 channel can clone their own or another member's voice via natural speech, `#clone`, or the Web Console, with cloned voice metadata persisted in Redis (or in-memory fallback).
 - **Scheduled Reminders & `#` Chat Commands**: Persistent Redis/in-memory reminder queue (`ZSET` + `HASH`) with live channel announcements, plus `#`-prefixed TS3 chat commands that avoid conflicts with `!` music bots and TS3 built-in `/` commands, including non-persistent runtime nickname switching (`#nick`).
-- **Embedded Web Console (`:8095`)**: Lightweight Axum single-page control panel with optional Bearer token auth (`TS_WEB_TOKEN`), live status telemetry, runtime toggles, direct speak/ask, reminder queue, voice clone library, nickname modal, and wake-word editor.
+- **Embedded Web Console (`:8095`)**: Lightweight Axum single-page control panel with optional Bearer token auth (`TS_WEB_TOKEN`), live status telemetry, runtime toggles, direct speak/ask, reminder queue, voice clone library, nickname & TS3 identity UID modal, and wake-word editor.
 
 ---
 
@@ -161,6 +161,7 @@ When `TS_WEB_ENABLED=true`, the embedded Axum UI is served on `TS_WEB_LISTEN` (b
 - `GET /` — Single-page Web Console
 - `GET /api/status` & `POST /api/switches` — Live connection/memory telemetry and runtime feature switches
 - `POST /api/nickname` — Live non-persistent TS3 nickname update (`{"nickname":"..."}` or `"reset"`)
+- `POST /api/identity` — Regenerate or import a persistent TS3 identity UID (`.ini`, `counterV...`, or JSON) and immediately reconnect
 - `POST /api/stop`, `POST /api/speak`, `POST /api/ask` — Playback stop, direct TTS speak (with optional `voice`), and simulated AI turn
 - `POST /api/context/clear`, `POST /api/context/compact` — Session memory reset and manual compaction
 - `GET/POST /api/reminders`, `DELETE /api/reminders/{id}` — Reminder queue management

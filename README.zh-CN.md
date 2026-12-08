@@ -21,7 +21,7 @@
 - **流式神经 TTS（`cosyvoice-v2` / `cosyvoice-v3-flash`）**：按句通过 CosyVoice WebSocket 流式合成语音，不仅支持按单轮动态切换模型与音色，还支持在同一次回复中通过 `<voice:音色名>` / `<voice:default>` 自由切换多角色声音，实现双人对口相声与频道小剧场。
 - **频道多用户声音复刻（`cosyvoice-v3-flash`）**：在本地内存中为近期发言的最多 8 位成员滚动保留最后 15 秒有效人声（约 3.84 MB 上限）。频道内任何成员都可通过自然语音、`#clone` 指令或 Web 控制台一键复刻自己或他人的声音，复刻音色元数据持久化存储于 Redis（离线可回退内存）。
 - **定时提醒与 `#` 前缀聊天指令**：基于 Redis（`ZSET` + `HASH`）或内存的定时提醒队列，到点自动频道文字 + 语音播报；提供仅以 `#` 触发的聊天指令（避开 `!` 音乐机器人和 TS3 内置 `/` 命令），包括重启不保留的实时热改名（`#nick`）。
-- **内嵌 Web 控制台（`:8095`）**：基于 Axum 的轻量单页控制台，支持可选 Bearer Token 鉴权（`TS_WEB_TOKEN`）、实时遥测面板、运行开关热切换、直接播报/模拟提问、提醒队列管理、音色复刻库、昵称弹窗及唤醒词热编辑。
+- **内嵌 Web 控制台（`:8095`）**：基于 Axum 的轻量单页控制台，支持可选 Bearer Token 鉴权（`TS_WEB_TOKEN`）、实时遥测面板、运行开关热切换、直接播报/模拟提问、提醒队列管理、音色复刻库、昵称与 TS3 身份 UID 弹窗及唤醒词热编辑。
 
 ---
 
@@ -161,6 +161,7 @@ cargo run --release -- --config config.toml
 - `GET /` — 单页 Web 控制台界面
 - `GET /api/status` & `POST /api/switches` — 获取运行遥测状态、热切换功能开关
 - `POST /api/nickname` — 运行时热改名（`{"nickname":"..."}` 或 `"reset"`）
+- `POST /api/identity` — 重新生成或导入持久化 TS3 身份 UID（支持 `.ini`、`counterV...` 或 JSON）并立即重连
 - `POST /api/stop`、`POST /api/speak`、`POST /api/ask` — 停止播报、直接语音播报（支持指定 `voice`）、模拟对话提问
 - `POST /api/context/clear`、`POST /api/context/compact` — 清空会话记忆或手动触发上下文压缩
 - `GET/POST /api/reminders`、`DELETE /api/reminders/{id}` — 管理定时提醒队列

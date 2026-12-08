@@ -135,7 +135,7 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 480px;
+      max-width: min(580px, 72vw);
     }
 
     .conn-pill, .activity-pill {
@@ -861,6 +861,9 @@
       flex-direction: column;
       gap: 13px;
     }
+    .modal-card.modal-wide {
+      max-width: 500px;
+    }
     .modal-title {
       margin: 0;
       font-size: 15px;
@@ -870,6 +873,44 @@
       margin: 0;
       font-size: 12.5px;
       color: var(--text-muted);
+    }
+    .uid-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 16, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .uid-box-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .uid-box-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .uid-value {
+      font-size: 12.5px;
+      color: var(--text);
+      word-break: break-all;
+      user-select: all;
+    }
+    .warn-callout {
+      padding: 9px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      background: rgba(251, 191, 36, 0.08);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.5;
     }
 
     /* Toast Stack */
@@ -959,6 +1000,7 @@
 
       <div class="header-actions">
         <button id="btn-nick" type="button" class="btn btn-sm">修改昵称</button>
+        <button id="btn-identity" type="button" class="btn btn-sm">身份 ID</button>
         <button id="btn-token" type="button" class="btn btn-sm">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
@@ -1272,6 +1314,61 @@
     </div>
   </div>
 
+  <!-- Bot Identity UID Modal -->
+  <div id="identity-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="identity-modal-title">
+    <div class="modal-card modal-wide">
+      <h3 id="identity-modal-title" class="modal-title">管理机器人 TS3 身份识别 ID (UID)</h3>
+
+      <div class="uid-box">
+        <div class="uid-box-head">
+          <span>当前 TS3 识别 ID (UID)</span>
+          <span id="id-current-level" class="chip accent">安全等级 8</span>
+        </div>
+        <div class="uid-box-row">
+          <code id="id-current-uid" class="mono uid-value">—</code>
+          <button id="btn-id-copy" type="button" class="btn btn-sm">复制 UID</button>
+        </div>
+      </div>
+
+      <div class="warn-callout">
+        更换身份会修改机器人的 TS3 UID、写入服务端 <span class="mono">identity.key</span> 并触发立即重连；原 UID 在服务器/频道绑定的权限组需重新分配。私钥不会回传或存储在浏览器中。
+      </div>
+
+      <div class="seg-tabs" role="tablist" aria-label="身份变更方式" style="align-self: flex-start;">
+        <button id="tab-id-gen" type="button" class="seg-tab active" role="tab" aria-selected="true">重新生成新身份</button>
+        <button id="tab-id-import" type="button" class="seg-tab" role="tab" aria-selected="false">导入已有身份</button>
+      </div>
+
+      <div id="panel-id-gen" style="display: flex; flex-direction: column; gap: 10px;">
+        <label for="id-gen-level" style="font-size: 12.5px; color: var(--text-muted);">目标安全等级</label>
+        <input id="id-gen-level" class="mono" type="number" min="8" max="20" value="8" />
+        <div id="id-level-hint" style="font-size: 11.5px; color: var(--text-dim);">
+          允许范围 8~20；安全等级越高生成耗时越长（N5105 建议 8~12）。
+        </div>
+        <div class="field-row" style="justify-content: flex-end; margin-top: 2px;">
+          <button id="btn-id-cancel-gen" type="button" class="btn btn-sm">取消</button>
+          <button id="btn-id-gen-submit" type="button" class="btn btn-sm btn-amber">生成新身份并重连</button>
+        </div>
+      </div>
+
+      <div id="panel-id-import" class="hidden" style="display: flex; flex-direction: column; gap: 10px;">
+        <textarea id="id-import-key" class="kw-editor" style="min-height: 105px;" autocomplete="off" spellcheck="false" placeholder="粘贴 TS3 客户端导出的 .ini 内容（含 identity=...）、counterV... 密钥串或 identity.key JSON"></textarea>
+        <input id="id-import-file" type="file" accept=".ini,.key,.json,.txt" class="hidden" />
+        <div class="field-row" style="justify-content: space-between;">
+          <button id="btn-id-pick-file" type="button" class="btn btn-sm">从文件读取 (.ini/.key)</button>
+          <div class="field-row" style="gap: 6px;">
+            <label for="id-import-level" style="font-size: 12px; color: var(--text-muted);">最低等级</label>
+            <input id="id-import-level" class="mono" type="number" min="8" max="20" placeholder="可选" style="width: 82px;" />
+          </div>
+        </div>
+        <div class="field-row" style="justify-content: flex-end; margin-top: 2px;">
+          <button id="btn-id-cancel-import" type="button" class="btn btn-sm">取消</button>
+          <button id="btn-id-import-submit" type="button" class="btn btn-sm btn-primary">导入并重连</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Token Auth Modal -->
   <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="token-modal-title">
     <div class="modal-card">
@@ -1329,6 +1426,10 @@
         switches: {},
         currentNickname: "",
         defaultNickname: "小爱同学",
+        currentUid: "",
+        identityLevel: 8,
+        identityMinLevel: 8,
+        identityMaxLevel: 20,
         connected: false,
         lastTurnsJson: "",
         lastRemindersJson: "",
@@ -1696,11 +1797,23 @@
         const nickname = conn.nickname || "—";
         state.connected = online;
         state.currentNickname = conn.nickname || "";
+        state.currentUid = conn.uid || "";
+        state.identityLevel = Number(conn.identity_level || 8);
+        if (data.identity_min_level !== undefined) {
+          state.identityMinLevel = Number(data.identity_min_level);
+        }
+        if (data.identity_max_level !== undefined) {
+          state.identityMaxLevel = Number(data.identity_max_level);
+        }
         if (data.default_nickname) {
           state.defaultNickname = data.default_nickname;
         }
         $("brand-title").textContent = nickname + " · 语音助手控制台";
-        $("brand-sub").textContent = serverName + " · 昵称: " + nickname;
+        const subText = serverName + " · 昵称: " + nickname + (state.currentUid ? " · UID: " + state.currentUid : "");
+        $("brand-sub").textContent = subText;
+        $("brand-sub").title = subText;
+        $("id-current-uid").textContent = state.currentUid || "—";
+        $("id-current-level").textContent = "安全等级 " + state.identityLevel;
         $("btn-nick").disabled = !online;
 
         $("kpi-channel").textContent = conn.channel_name || "未进入频道";
@@ -2038,6 +2151,96 @@
         $("nick-modal").classList.add("hidden");
       }
 
+      function switchIdentityTab(mode) {
+        const isGen = mode === "gen";
+        $("tab-id-gen").classList.toggle("active", isGen);
+        $("tab-id-gen").setAttribute("aria-selected", String(isGen));
+        $("tab-id-import").classList.toggle("active", !isGen);
+        $("tab-id-import").setAttribute("aria-selected", String(!isGen));
+        $("panel-id-gen").classList.toggle("hidden", !isGen);
+        $("panel-id-import").classList.toggle("hidden", isGen);
+      }
+
+      function openIdentityModal() {
+        switchIdentityTab("gen");
+        $("id-current-uid").textContent = state.currentUid || "—";
+        $("id-current-level").textContent = "安全等级 " + state.identityLevel;
+        const minLvl = state.identityMinLevel || 8;
+        const maxLvl = Math.max(minLvl, state.identityMaxLevel || 20);
+        $("id-gen-level").min = String(minLvl);
+        $("id-gen-level").max = String(maxLvl);
+        $("id-gen-level").value = String(minLvl);
+        $("id-import-level").min = String(minLvl);
+        $("id-import-level").max = String(maxLvl);
+        $("id-import-level").value = "";
+        $("id-level-hint").textContent = "允许范围 " + minLvl + "~" + maxLvl + "；安全等级越高生成耗时越长（N5105 建议 8~12）。";
+        $("id-import-key").value = "";
+        $("id-import-file").value = "";
+        $("identity-modal").classList.remove("hidden");
+      }
+
+      function closeIdentityModal() {
+        $("identity-modal").classList.add("hidden");
+        $("id-import-key").value = "";
+        $("id-import-file").value = "";
+      }
+
+      async function copyCurrentUid() {
+        const uid = state.currentUid || "";
+        if (!uid) {
+          toast("当前暂无可复制的 UID", "err");
+          return;
+        }
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(uid);
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = uid;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            ta.remove();
+          }
+          toast("已复制 TS3 UID");
+        } catch {
+          toast("复制失败，请手动选中 UID 复制", "err");
+        }
+      }
+
+      async function submitIdentity(payload) {
+        const btns = [$("btn-id-gen-submit"), $("btn-id-import-submit"), $("btn-id-pick-file")];
+        const prevGenText = $("btn-id-gen-submit").textContent;
+        const prevImpText = $("btn-id-import-submit").textContent;
+        btns.forEach((b) => { b.disabled = true; });
+        if (payload.mode === "generate") {
+          $("btn-id-gen-submit").textContent = "正在生成并重连...";
+        } else {
+          $("btn-id-import-submit").textContent = "正在导入并重连...";
+        }
+        try {
+          const res = await apiFetch("/api/identity", {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          closeIdentityModal();
+          toast("TS3 身份已更新，新 UID: " + (res.uid || "") + "，正在自动重连");
+          await refreshAll();
+          setTimeout(refreshAll, 1500);
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          $("id-import-key").value = "";
+          $("id-import-file").value = "";
+          $("btn-id-gen-submit").textContent = prevGenText;
+          $("btn-id-import-submit").textContent = prevImpText;
+          btns.forEach((b) => { b.disabled = false; });
+        }
+      }
+
       async function submitNickname(targetNick) {
         const btns = [$("btn-nick-save"), $("btn-nick-reset")];
         btns.forEach((b) => { b.disabled = true; });
@@ -2261,6 +2464,77 @@
         if (e.target === $("nick-modal")) closeNickModal();
       });
 
+      $("btn-identity").addEventListener("click", openIdentityModal);
+      $("btn-id-copy").addEventListener("click", copyCurrentUid);
+      $("tab-id-gen").addEventListener("click", () => switchIdentityTab("gen"));
+      $("tab-id-import").addEventListener("click", () => switchIdentityTab("import"));
+      $("btn-id-cancel-gen").addEventListener("click", closeIdentityModal);
+      $("btn-id-cancel-import").addEventListener("click", closeIdentityModal);
+      $("identity-modal").addEventListener("click", (e) => {
+        if (e.target === $("identity-modal")) closeIdentityModal();
+      });
+      $("btn-id-pick-file").addEventListener("click", () => {
+        $("id-import-file").click();
+      });
+      $("id-import-file").addEventListener("change", () => {
+        const input = $("id-import-file");
+        const file = input.files && input.files[0];
+        if (!file) return;
+        if (file.size > 8192) {
+          toast("所选文件过大（上限 8192 字节）", "err");
+          input.value = "";
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          $("id-import-key").value = typeof reader.result === "string" ? reader.result : "";
+          input.value = "";
+          toast("已读取密钥文件，请确认后导入");
+        };
+        reader.onerror = () => {
+          toast("读取密钥文件失败", "err");
+          input.value = "";
+        };
+        reader.readAsText(file);
+      });
+      $("btn-id-gen-submit").addEventListener("click", () => {
+        const rawLevel = $("id-gen-level").value.trim();
+        const level = Number(rawLevel);
+        const minLvl = state.identityMinLevel || 8;
+        const maxLvl = Math.max(minLvl, state.identityMaxLevel || 20);
+        if (!Number.isInteger(level) || level < minLvl || level > maxLvl) {
+          toast("安全等级需为 " + minLvl + "~" + maxLvl + " 的整数", "err");
+          return;
+        }
+        if (!window.confirm("确定要重新生成新的 TS3 身份识别 ID 并立即断开重连吗？原 UID 绑定的服务器/频道权限需要重新分配。")) {
+          return;
+        }
+        submitIdentity({ mode: "generate", security_level: level });
+      });
+      $("btn-id-import-submit").addEventListener("click", () => {
+        const key = $("id-import-key").value.trim();
+        if (!key) {
+          toast("请粘贴或选择 TS3 身份密钥文件", "err");
+          return;
+        }
+        const payload = { mode: "import", key };
+        const rawLevel = $("id-import-level").value.trim();
+        if (rawLevel) {
+          const level = Number(rawLevel);
+          const minLvl = state.identityMinLevel || 8;
+          const maxLvl = Math.max(minLvl, state.identityMaxLevel || 20);
+          if (!Number.isInteger(level) || level < minLvl || level > maxLvl) {
+            toast("最低安全等级需为 " + minLvl + "~" + maxLvl + " 的整数", "err");
+            return;
+          }
+          payload.security_level = level;
+        }
+        if (!window.confirm("确定要导入该 TS3 身份并立即覆盖 identity.key 重连吗？")) {
+          return;
+        }
+        submitIdentity(payload);
+      });
+
       $("btn-token").addEventListener("click", openTokenModal);
       $("btn-auth-banner").addEventListener("click", openTokenModal);
       $("btn-token-cancel").addEventListener("click", closeTokenModal);
@@ -2284,6 +2558,7 @@
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           if (!$("nick-modal").classList.contains("hidden")) closeNickModal();
+          if (!$("identity-modal").classList.contains("hidden")) closeIdentityModal();
           if (!$("token-modal").classList.contains("hidden")) closeTokenModal();
         }
       });

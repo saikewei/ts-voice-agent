@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,6 +126,7 @@ pub struct ConnectionSnapshot {
     pub channel_name: String,
     pub nickname: String,
     pub uid: String,
+    pub identity_level: u8,
     pub members: Vec<String>,
     pub activity: AgentActivity,
 }
@@ -151,6 +153,43 @@ pub fn validate_ts_nickname(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Wrapper around `tsclientlib::Identity` whose `Debug` impl redacts private key material.
+pub struct RedactedIdentity(Box<tsclientlib::Identity>);
+
+impl RedactedIdentity {
+    pub fn new(identity: tsclientlib::Identity) -> Self {
+        Self(Box::new(identity))
+    }
+
+    pub fn into_inner(self) -> tsclientlib::Identity {
+        *self.0
+    }
+
+    pub fn uid(&self) -> String {
+        self.0.key().to_pub().get_uid()
+    }
+
+    pub fn level(&self) -> u8 {
+        self.0.level()
+    }
+}
+
+impl fmt::Debug for RedactedIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactedIdentity")
+            .field("uid", &self.uid())
+            .field("level", &self.level())
+            .finish()
+    }
+}
+
+/// Public confirmation returned after updating the bot's TS3 identity.
+#[derive(Debug, Clone, Serialize)]
+pub struct IdentityUpdated {
+    pub uid: String,
+    pub security_level: u8,
+}
+
 /// Commands dispatched from the Web console into the TS3 coordinator loop.
 #[derive(Debug)]
 pub enum ControlCommand {
@@ -167,6 +206,10 @@ pub enum ControlCommand {
     SetNickname {
         nickname: String,
         reply: oneshot::Sender<std::result::Result<String, String>>,
+    },
+    UpdateIdentity {
+        identity: RedactedIdentity,
+        reply: oneshot::Sender<std::result::Result<IdentityUpdated, String>>,
     },
     ClearContext,
     CompactContext,
@@ -188,6 +231,7 @@ pub struct AppState {
     pub tts_model: String,
     pub tts_voice: String,
     pub default_nickname: String,
+    pub identity_security_level: u8,
     pub control_tx: mpsc::Sender<ControlCommand>,
     pub context: Arc<Mutex<SessionContext>>,
     conn: Arc<Mutex<ConnectionSnapshot>>,
@@ -200,6 +244,7 @@ impl AppState {
     pub fn new(
         cfg: &Config,
         uid: String,
+        identity_level: u8,
         switches: Arc<RuntimeSwitches>,
         active_decoders: Arc<AtomicUsize>,
         reminders: Arc<dyn ReminderStore>,
@@ -222,6 +267,7 @@ impl AppState {
             tts_model: cfg.tts_model.clone(),
             tts_voice: cfg.tts_voice.clone(),
             default_nickname: cfg.nickname.clone(),
+            identity_security_level: cfg.identity_security_level,
             control_tx,
             context: Arc::new(Mutex::new(SessionContext::new(
                 cfg.context_window_secs,
@@ -234,6 +280,7 @@ impl AppState {
                 channel_name: String::new(),
                 nickname: cfg.nickname.clone(),
                 uid,
+                identity_level,
                 members: Vec::new(),
                 activity: AgentActivity::Idle,
             })),
@@ -349,6 +396,12 @@ impl AppState {
             guard.nickname = nickname;
         }
     }
+
+    pub fn set_identity(&self, uid: String, identity_level: u8) {
+        let mut guard = self.conn.lock().expect("conn snapshot lock poisoned");
+        guard.uid = uid;
+        guard.identity_level = identity_level;
+    }
 }
 
 #[cfg(test)]
@@ -364,5 +417,17 @@ mod tests {
         assert!(validate_ts_nickname("小星").is_err());
         assert!(validate_ts_nickname(&"a".repeat(31)).is_err());
         assert!(validate_ts_nickname("小爱\n同学").is_err());
+    }
+
+    #[test]
+    fn redacted_identity_debug_hides_private_key() {
+        let id = tsclientlib::Identity::create();
+        let serialized: serde_json::Value = serde_json::to_value(&id).unwrap();
+        let priv_key = serialized["key"].as_str().unwrap();
+
+        let wrapped = RedactedIdentity::new(id);
+        let debug_str = format!("{wrapped:?}");
+        assert!(debug_str.contains(&wrapped.uid()));
+        assert!(!debug_str.contains(priv_key));
     }
 }

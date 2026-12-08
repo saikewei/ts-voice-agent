@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -20,24 +21,39 @@ use crate::llm::ContextSnapshot;
 use crate::reminder::{beijing_now, parse_due_time_cst};
 use crate::state::{
     validate_ts_nickname, AppState, ChannelClientInfo, ConnectionSnapshot, ControlCommand,
-    SwitchesPatch, SwitchesSnapshot, TurnRecord,
+    RedactedIdentity, SwitchesPatch, SwitchesSnapshot, TurnRecord,
 };
+use crate::ts3::identity as ts_identity;
 use crate::voice::resolve_channel_client;
 
 #[derive(Clone)]
 struct WebState {
     app: AppState,
     token: Option<String>,
+    identity_busy: Arc<AtomicBool>,
+}
+
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Build the Axum router (shared between production server and unit tests).
 pub fn build_router(app: AppState, token: Option<String>) -> Router {
-    let web_state = WebState { app, token };
+    let web_state = WebState {
+        app,
+        token,
+        identity_busy: Arc::new(AtomicBool::new(false)),
+    };
 
     let api = Router::new()
         .route("/status", get(get_status))
         .route("/switches", post(post_switches))
         .route("/nickname", post(post_nickname))
+        .route("/identity", post(post_identity))
         .route("/stop", post(post_stop))
         .route("/speak", post(post_speak))
         .route("/ask", post(post_ask))
@@ -125,6 +141,8 @@ struct StatusResponse {
     connection: ConnectionSnapshot,
     channel_clients: Vec<ChannelClientInfo>,
     default_nickname: String,
+    identity_min_level: u8,
+    identity_max_level: u8,
     uptime_secs: u64,
     active_decoders: usize,
     rss_kb: Option<u64>,
@@ -146,6 +164,10 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
         connection: app.connection_snapshot(),
         channel_clients: app.channel_clients(),
         default_nickname: app.default_nickname.clone(),
+        identity_min_level: app.identity_security_level,
+        identity_max_level: app
+            .identity_security_level
+            .max(ts_identity::MAX_WEB_IDENTITY_SECURITY_LEVEL),
         uptime_secs: app.started_at.elapsed().as_secs(),
         active_decoders: app.active_decoders.load(Ordering::Relaxed),
         rss_kb: read_process_rss_kb(),
@@ -228,6 +250,114 @@ async fn post_nickname(
         Ok(Ok(Err(msg))) => api_error(StatusCode::CONFLICT, msg),
         Ok(Err(_)) => api_error(StatusCode::SERVICE_UNAVAILABLE, "改名请求已取消"),
         Err(_) => api_error(StatusCode::GATEWAY_TIMEOUT, "等待 TS3 服务器确认超时"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IdentityUpdateMode {
+    Generate,
+    Import,
+}
+
+#[derive(Deserialize)]
+struct UpdateIdentityRequest {
+    mode: IdentityUpdateMode,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    security_level: Option<u8>,
+}
+
+async fn post_identity(
+    State(state): State<WebState>,
+    Json(req): Json<UpdateIdentityRequest>,
+) -> impl IntoResponse {
+    if state
+        .identity_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "正在更新 TS3 身份，请等待当前操作完成",
+        );
+    }
+    let _busy_guard = AtomicFlagGuard(Arc::clone(&state.identity_busy));
+
+    let min_level = state.app.identity_security_level;
+    let max_level = min_level.max(ts_identity::MAX_WEB_IDENTITY_SECURITY_LEVEL);
+    let target_level = req.security_level.unwrap_or(min_level);
+    if target_level < min_level || target_level > max_level {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("安全等级需在 {min_level}~{max_level} 之间"),
+        );
+    }
+
+    let raw_key = match req.mode {
+        IdentityUpdateMode::Generate => None,
+        IdentityUpdateMode::Import => {
+            let Some(raw) = req.key else {
+                return api_error(StatusCode::BAD_REQUEST, "请粘贴或上传 TS3 身份密钥");
+            };
+            if raw.trim().is_empty() {
+                return api_error(StatusCode::BAD_REQUEST, "TS3 身份密钥内容不能为空");
+            }
+            if raw.len() > 8192 {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "TS3 身份密钥内容过长（上限 8192 字节）",
+                );
+            }
+            Some(raw)
+        }
+    };
+
+    let parsed = tokio::task::spawn_blocking(move || match raw_key {
+        None => Ok(ts_identity::generate_identity(target_level)),
+        Some(raw) => ts_identity::parse_identity_input(&raw, target_level),
+    })
+    .await;
+
+    let identity = match parsed {
+        Ok(Ok(id)) => id,
+        Ok(Err(err)) => return api_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("身份处理任务异常：{err}"),
+            )
+        }
+    };
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if let Err(err) = state
+        .app
+        .control_tx
+        .send(ControlCommand::UpdateIdentity {
+            identity: RedactedIdentity::new(identity),
+            reply: reply_tx,
+        })
+        .await
+    {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
+
+    match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+        Ok(Ok(Ok(updated))) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "uid": updated.uid,
+                "security_level": updated.security_level,
+                "reconnecting": true,
+            })),
+        )
+            .into_response(),
+        Ok(Ok(Err(msg))) => api_error(StatusCode::INTERNAL_SERVER_ERROR, msg),
+        Ok(Err(_)) => api_error(StatusCode::SERVICE_UNAVAILABLE, "身份更新请求已取消"),
+        Err(_) => api_error(StatusCode::GATEWAY_TIMEOUT, "等待应用新身份超时"),
     }
 }
 
@@ -734,6 +864,7 @@ mod tests {
         AppState::new(
             &cfg,
             "test-uid".to_string(),
+            8,
             switches,
             Arc::new(AtomicUsize::new(0)),
             reminders,
@@ -953,6 +1084,7 @@ mod tests {
         let app_state = AppState::new(
             &cfg,
             "test-uid".to_string(),
+            8,
             switches,
             Arc::new(AtomicUsize::new(0)),
             reminders,
@@ -1047,6 +1179,161 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+
+        coord.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn identity_endpoint_generates_imports_and_validates() {
+        let mut cfg = Config::for_tests();
+        cfg.kws_keywords_path = std::env::temp_dir().join(format!(
+            "ts_voice_web_ident_{}/keywords.txt",
+            std::process::id()
+        ));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let reminders = Arc::new(MemoryReminderStore::default());
+        let switches = Arc::new(RuntimeSwitches::from_config(&cfg));
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::clone(&switches),
+            )
+            .unwrap(),
+        );
+        let app_state = AppState::new(
+            &cfg,
+            "initial-uid".to_string(),
+            8,
+            switches,
+            Arc::new(AtomicUsize::new(0)),
+            reminders,
+            voice_manager,
+            true,
+            true,
+            ctrl_tx,
+        );
+        let router = build_router(app_state, None);
+
+        // 1. Out-of-range security level -> 400
+        let bad_level = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/identity")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"generate","security_level":99}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_level.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Empty import key -> 400
+        let empty_import = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/identity")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"import","key":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_import.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Malformed import key -> 400 without echoing input secret
+        let bad_import = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/identity")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"mode":"import","key":"SECRET_INVALID_TOKEN"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_import.status(), StatusCode::BAD_REQUEST);
+        let bad_body = axum::body::to_bytes(bad_import.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&bad_body).contains("SECRET_INVALID_TOKEN"));
+
+        // Mock coordinator responding to generate + import
+        let coord = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Some(ControlCommand::UpdateIdentity { identity, reply }) =
+                    ctrl_rx.recv().await
+                {
+                    let uid = identity.uid();
+                    let security_level = identity.level();
+                    let _ = reply.send(Ok(crate::state::IdentityUpdated {
+                        uid,
+                        security_level,
+                    }));
+                }
+            }
+        });
+
+        // 4. Generate -> 200 with public UID only
+        let gen_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/identity")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"generate"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_bytes = axum::body::to_bytes(gen_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let gen_json: serde_json::Value = serde_json::from_slice(&gen_bytes).unwrap();
+        assert_eq!(gen_json["ok"], true);
+        assert_eq!(gen_json["reconnecting"], true);
+        assert!(gen_json["uid"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(gen_json.get("key").is_none());
+
+        // 5. Import TS3 .ini snippet -> 200 with expected UID and level 21, no private key returned
+        const KNOWN_TS_KEY: &str = "2792354VMG8DAgeAAgEgAiEA6rtKxDn/o/Bo50rNtAE5Ph3h2RKLHQ0gbFkvm2yA79kCIQCrfzAZts/vHP+3MOetKLjNnpZXt4c6U3UB4gWLKR4H9AIgYTyJofmztcTBjq3KZcDdxu+G4RPVwE5vg8VaN2jbQao=";
+        let ini_payload = serde_json::json!({
+            "mode": "import",
+            "key": format!("[Identity]\nid=default\nidentity=\"{KNOWN_TS_KEY}\"\n")
+        });
+        let imp_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/identity")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ini_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(imp_resp.status(), StatusCode::OK);
+        let imp_bytes = axum::body::to_bytes(imp_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let imp_text = String::from_utf8_lossy(&imp_bytes);
+        assert!(!imp_text.contains(KNOWN_TS_KEY));
+        let imp_json: serde_json::Value = serde_json::from_slice(&imp_bytes).unwrap();
+        assert_eq!(imp_json["ok"], true);
+        assert_eq!(imp_json["uid"], "test/9PZ9vww/Bpf5vJxtJhpz80=");
+        assert_eq!(imp_json["security_level"], 21);
+        assert!(imp_json.get("key").is_none());
 
         coord.await.unwrap();
     }
