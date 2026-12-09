@@ -5,10 +5,11 @@ use anyhow::Result;
 use super::codec::OpusEncoder48k;
 use super::{ENCODE_SAMPLE_RATE, FRAME_SAMPLES_48K, MAX_OPUS_PACKET_BYTES};
 
-/// Pre-encoded 48kHz Opus frames ready to push at 20ms intervals with zero encode cost.
+/// Pre-encoded 48kHz Opus frames paired with raw 48kHz PCM for dynamic volume scaling.
 #[derive(Debug, Clone)]
 pub struct PreEncodedOpus {
     pub frames: Arc<Vec<Vec<u8>>>,
+    pub pcm_48k: Arc<Vec<i16>>,
 }
 
 /// Synthesize and pre-encode a crisp ~180ms wake chime ("ding") as 48kHz Opus frames.
@@ -75,6 +76,7 @@ fn encode_pcm_48k(pcm: &[i16]) -> Result<PreEncodedOpus> {
 
     Ok(PreEncodedOpus {
         frames: Arc::new(frames),
+        pcm_48k: Arc::new(pcm.to_vec()),
     })
 }
 
@@ -88,9 +90,11 @@ mod tests {
     fn wake_and_thinking_chimes_preencode_and_decode_cleanly() {
         let wake = build_wake_chime().unwrap();
         assert_eq!(wake.frames.len(), 9);
+        assert_eq!(wake.pcm_48k.len(), 9 * FRAME_SAMPLES_48K);
 
         let think = build_thinking_chime().unwrap();
         assert_eq!(think.frames.len(), 13);
+        assert_eq!(think.pcm_48k.len(), 13 * FRAME_SAMPLES_48K);
 
         let mut decoder = OpusDecoder16k::new().unwrap();
         for frames in [&wake.frames, &think.frames] {

@@ -53,6 +53,7 @@ pub fn build_router(app: AppState, token: Option<String>) -> Router {
     let api = Router::new()
         .route("/status", get(get_status))
         .route("/switches", post(post_switches))
+        .route("/volume", post(post_volume))
         .route("/nickname", post(post_nickname))
         .route("/identity", post(post_identity))
         .route("/stop", post(post_stop))
@@ -153,6 +154,8 @@ struct StatusResponse {
     tts_configured: bool,
     tts_model: String,
     tts_voice: String,
+    volume: u8,
+    default_volume: u8,
     voice_clone_model: String,
     switches: SwitchesSnapshot,
     channel_history: ChannelHistorySnapshot,
@@ -183,6 +186,8 @@ async fn get_status(State(state): State<WebState>) -> Json<StatusResponse> {
         tts_configured: app.tts_configured,
         tts_model: app.tts_model.clone(),
         tts_voice: app.tts_voice.clone(),
+        volume: app.volume(),
+        default_volume: app.default_volume,
         voice_clone_model: app.voice_manager.clone_model.clone(),
         switches,
         channel_history,
@@ -200,6 +205,52 @@ async fn post_switches(
         state.app.channel_history.clear();
     }
     Json(state.app.switches.snapshot())
+}
+
+#[derive(Deserialize)]
+struct SetVolumeRequest {
+    #[serde(default)]
+    volume: Option<i32>,
+    #[serde(default)]
+    delta: Option<i32>,
+    #[serde(default)]
+    reset: Option<bool>,
+}
+
+async fn post_volume(
+    State(state): State<WebState>,
+    Json(req): Json<SetVolumeRequest>,
+) -> impl IntoResponse {
+    let target = if req.reset == Some(true) {
+        state.app.default_volume
+    } else if let Some(v) = req.volume {
+        if !(0..=100).contains(&v) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("音量须为 0~100 之间的整数（收到 {v}）"),
+            );
+        }
+        v as u8
+    } else if let Some(d) = req.delta {
+        ((state.app.volume() as i32) + d).clamp(0, 100) as u8
+    } else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "请提供 volume (0~100)、delta 或 reset=true",
+        );
+    };
+
+    let applied = state.app.set_volume(target);
+    tracing::info!(volume = applied, "updated playback volume via web console");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "volume": applied,
+            "default_volume": state.app.default_volume,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1368,6 +1419,93 @@ mod tests {
         assert!(imp_json.get("key").is_none());
 
         coord.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn volume_endpoint_validates_updates_and_resets() {
+        let kw_path = std::env::temp_dir().join(format!(
+            "ts_voice_web_vol_{}/keywords.txt",
+            std::process::id()
+        ));
+        let app_state = test_app_state(kw_path);
+        let router = build_router(app_state.clone(), None);
+
+        // Out-of-range volume -> 400
+        let bad = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"volume":120}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Missing parameters -> 400
+        let empty = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+        // Set explicit volume -> 200
+        let set_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"volume":75}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status(), StatusCode::OK);
+        assert_eq!(app_state.volume(), 75);
+
+        // Delta adjust -> 200 (clamped)
+        let delta_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"delta":40}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delta_resp.status(), StatusCode::OK);
+        assert_eq!(app_state.volume(), 100);
+
+        // Reset -> restores default_volume
+        let reset_resp = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"reset":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+        assert_eq!(app_state.volume(), app_state.default_volume);
     }
 
     #[test]

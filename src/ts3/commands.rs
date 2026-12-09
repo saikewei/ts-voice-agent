@@ -24,6 +24,9 @@ pub enum ChatCommand {
     SetNickname {
         nickname: Option<String>,
     },
+    SetVolume {
+        arg: Option<String>,
+    },
     Theater {
         prompt: Option<String>,
     },
@@ -135,6 +138,15 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
             };
             Some(ChatCommand::SetNickname { nickname })
         }
+        "vol" | "volume" | "音量" => {
+            let clean = tail.trim();
+            let arg = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+            Some(ChatCommand::SetVolume { arg })
+        }
         "theater" | "skit" | "crosstalk" | "剧场" | "小剧场" | "相声" | "演" => {
             let clean = tail.trim();
             let prompt = if clean.is_empty() {
@@ -168,8 +180,47 @@ pub fn help_text() -> &'static str {
      • #theater [主题或角色]  — 让 AI 自由切换已有音色表演对口相声 / 频道小剧场\n\
      • #delvoice <音色名>  — 删除已复刻的音色\n\
      • #nick <新昵称|reset>  — 临时修改机器人 TS 昵称（3~30 字符，重启恢复默认）\n\
+     • #vol [0~100|+10|-10|mute|reset]  — 查看或实时调整机器人播报音量（默认 50，实时生效）\n\
      • #stop  — 立即打断当前说话\n\
      • #clear — 清空对话上下文"
+}
+
+/// Parse a `#vol` argument into a target `0..=100` volume using `current` and `default_volume`.
+pub fn parse_volume_arg(raw: &str, current: u8, default_volume: u8) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("音量参数不能为空".to_string());
+    }
+
+    match trimmed.to_ascii_lowercase().as_str() {
+        "reset" | "default" | "默认" => return Ok(default_volume.min(100)),
+        "mute" | "静音" => return Ok(0),
+        "up" | "+" | "大点" | "调大" | "加大" => {
+            return Ok(current.saturating_add(10).min(100));
+        }
+        "down" | "-" | "小点" | "调小" | "减小" => {
+            return Ok(current.saturating_sub(10));
+        }
+        _ => {}
+    }
+
+    let num_str = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if num_str.starts_with('+') || num_str.starts_with('-') {
+        if let Ok(delta) = num_str.parse::<i32>() {
+            return Ok((current as i32 + delta).clamp(0, 100) as u8);
+        }
+        return Err(format!(
+            "无效的音量参数「{trimmed}」，请输入 0~100、+10/-10、up/down、mute 或 reset"
+        ));
+    }
+
+    match num_str.parse::<i32>() {
+        Ok(val) if (0..=100).contains(&val) => Ok(val as u8),
+        Ok(_) => Err(format!("音量须为 0~100 之间的整数（当前 {current}）")),
+        Err(_) => Err(format!(
+            "无效的音量参数「{trimmed}」，请输入 0~100、+10/-10、up/down、mute 或 reset"
+        )),
+    }
 }
 
 fn unwrap_matching_quotes(input: &str) -> &str {
@@ -362,5 +413,33 @@ mod tests {
             parse_chat_command("#bogus"),
             Some(ChatCommand::Unknown("bogus".to_string()))
         );
+
+        assert_eq!(
+            parse_chat_command("#vol"),
+            Some(ChatCommand::SetVolume { arg: None })
+        );
+        assert_eq!(
+            parse_chat_command("#volume 75"),
+            Some(ChatCommand::SetVolume {
+                arg: Some("75".to_string())
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#音量 +10"),
+            Some(ChatCommand::SetVolume {
+                arg: Some("+10".to_string())
+            })
+        );
+
+        assert_eq!(parse_volume_arg("80", 50, 50), Ok(80));
+        assert_eq!(parse_volume_arg("35%", 50, 50), Ok(35));
+        assert_eq!(parse_volume_arg("+15", 90, 50), Ok(100));
+        assert_eq!(parse_volume_arg("-20%", 10, 50), Ok(0));
+        assert_eq!(parse_volume_arg("up", 45, 50), Ok(55));
+        assert_eq!(parse_volume_arg("调小", 8, 50), Ok(0));
+        assert_eq!(parse_volume_arg("mute", 50, 50), Ok(0));
+        assert_eq!(parse_volume_arg("reset", 10, 50), Ok(50));
+        assert!(parse_volume_arg("150", 50, 50).is_err());
+        assert!(parse_volume_arg("abc", 50, 50).is_err());
     }
 }

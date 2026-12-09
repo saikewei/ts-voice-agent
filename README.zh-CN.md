@@ -141,6 +141,7 @@ cargo run --release -- --config config.toml
 | `#theater [主题或角色]` | `#skit`, `#crosstalk`, `#剧场`, `#小剧场`, `#相声`, `#演` | 让 AI 自由切换已有音色表演一段对口相声或频道小剧场 | `#theater`<br>`#相声 吐槽连跪` |
 | `#delvoice <音色名>` | `#deletevoice`, `#删除音色` | 删除已复刻的音色（同步清理 DashScope 云端与本地记录） | `#delvoice 老张` |
 | `#nick <新昵称\|reset>` | `#nickname`, `#rename`, `#改名`, `#昵称` | 运行时临时修改机器人 TS 昵称（3-30 字符，纯内存生效，重启恢复 `TS_NICKNAME`） | `#nick 小爱 2.0`<br>`#nick reset` |
+| `#vol [数值\|+N\|-N\|up\|down\|mute\|reset]` | `#volume`, `#音量` | 查看或实时调节播报音量（`0..=100`，默认 `50`，下一帧立即生效） | `#vol`<br>`#vol 80`<br>`#vol +10` |
 | `#stop` | `#闭嘴`, `#停止` | 立即打断当前思考并停止音频播报 | `#stop` |
 | `#clear` | `#清空`, `#重置` | 清空会话上下文（`previous_response_id` 与压缩摘要） | `#clear` |
 | `#help` | `#帮助`, `#指令` | 输出聊天指令帮助列表 | `#help` |
@@ -162,6 +163,7 @@ cargo run --release -- --config config.toml
 
 - `GET /` — 单页 Web 控制台界面
 - `GET /api/status` & `POST /api/switches` — 获取运行遥测状态、热切换功能开关
+- `POST /api/volume` — 实时调整播报音量（支持 `volume: 0..=100`、`delta` 或 `reset: true`）
 - `POST /api/nickname` — 运行时热改名（`{"nickname":"..."}` 或 `"reset"`）
 - `POST /api/identity` — 重新生成或导入持久化 TS3 身份 UID（支持 `.ini`、`counterV...` 或 JSON）并立即重连
 - `POST /api/stop`、`POST /api/speak`、`POST /api/ask` — 停止播报、直接语音播报（支持指定 `voice`）、模拟对话提问

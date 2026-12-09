@@ -778,6 +778,30 @@
       cursor: not-allowed;
     }
 
+    /* Volume Control */
+    .volume-box {
+      padding: 11px 12px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      background: rgba(7, 10, 16, 0.45);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .volume-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    input[type="range"].vol-slider {
+      width: 100%;
+      margin: 2px 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
     /* Reminders */
     .rem-list {
       display: flex;
@@ -1195,6 +1219,25 @@
             <span style="font-size: 11.5px; color: var(--text-dim);">即时生效</span>
           </div>
           <div class="card-body">
+            <div class="volume-box">
+              <div class="volume-head">
+                <div class="switch-title">
+                  <span>播报音量</span>
+                  <span id="vol-badge" class="chip accent mono">50%</span>
+                </div>
+                <div class="quick-pills" aria-label="快捷音量预设">
+                  <button type="button" class="quick-pill" data-vol="0">静音</button>
+                  <button type="button" class="quick-pill" data-vol="25">25%</button>
+                  <button type="button" class="quick-pill" data-vol-reset="1">默认</button>
+                  <button type="button" class="quick-pill" data-vol="80">80%</button>
+                  <button type="button" class="quick-pill" data-vol="100">100%</button>
+                </div>
+              </div>
+              <input id="vol-slider" class="vol-slider" type="range" min="0" max="100" step="1" value="50" aria-label="播报音量" />
+              <div class="switch-desc">
+                50% 为标准原音量（支持 0~100% 实时平滑调节，聊天指令：<span class="mono">#vol</span>）
+              </div>
+            </div>
             <div id="switch-list" class="switch-list"></div>
           </div>
         </section>
@@ -1432,6 +1475,10 @@
         identityLevel: 8,
         identityMinLevel: 8,
         identityMaxLevel: 20,
+        volume: 50,
+        defaultVolume: 50,
+        volDragging: false,
+        volDebounceTimer: null,
         connected: false,
         lastTurnsJson: "",
         lastRemindersJson: "",
@@ -1533,6 +1580,34 @@
         if (kb === null || kb === undefined) return "内存占用：不可用";
         const mb = Number(kb) / 1024;
         return "内存占用：" + mb.toFixed(1) + " MB";
+      }
+
+      function renderVolumeBadge(vol) {
+        const v = Math.max(0, Math.min(100, Math.round(Number(vol) || 0)));
+        const badge = $("vol-badge");
+        badge.textContent = v === 0 ? "静音 0%" : v + "%";
+        badge.className = "chip mono " + (v === 0 ? "rose" : "accent");
+      }
+
+      async function commitVolume(payload, showToastMsg = false) {
+        try {
+          const res = await apiFetch("/api/volume", {
+            method: "POST",
+            body: JSON.stringify(payload)
+          });
+          if (res && res.volume !== undefined) {
+            state.volume = Number(res.volume);
+            if (!state.volDragging) {
+              $("vol-slider").value = String(state.volume);
+              renderVolumeBadge(state.volume);
+            }
+          }
+          if (showToastMsg) {
+            toast(state.volume === 0 ? "播报音量已设为静音 (0%)" : "播报音量已调整为 " + state.volume + "%");
+          }
+        } catch (err) {
+          toast(err.message, "err");
+        }
       }
 
       function renderSwitches(switches) {
@@ -1810,6 +1885,16 @@
         }
         if (data.default_nickname) {
           state.defaultNickname = data.default_nickname;
+        }
+        if (data.volume !== undefined) {
+          state.volume = Number(data.volume);
+        }
+        if (data.default_volume !== undefined) {
+          state.defaultVolume = Number(data.default_volume);
+        }
+        if (!state.volDragging) {
+          $("vol-slider").value = String(state.volume);
+          renderVolumeBadge(state.volume);
         }
         $("brand-title").textContent = nickname + " · 语音助手控制台";
         const subText = serverName + " · 昵称: " + nickname + (state.currentUid ? " · UID: " + state.currentUid : "");
@@ -2293,6 +2378,43 @@
         btn.addEventListener("click", () => {
           $("rem-delay").value = btn.getAttribute("data-delay") || "";
           $("rem-due-at").value = "";
+        });
+      });
+
+      $("vol-slider").addEventListener("input", () => {
+        state.volDragging = true;
+        const val = Number($("vol-slider").value);
+        renderVolumeBadge(val);
+        clearTimeout(state.volDebounceTimer);
+        state.volDebounceTimer = setTimeout(() => {
+          commitVolume({ volume: val }, false);
+        }, 120);
+      });
+      $("vol-slider").addEventListener("change", () => {
+        clearTimeout(state.volDebounceTimer);
+        state.volDragging = false;
+        const val = Number($("vol-slider").value);
+        renderVolumeBadge(val);
+        commitVolume({ volume: val }, true);
+      });
+      $("vol-slider").addEventListener("pointerup", () => {
+        state.volDragging = false;
+      });
+      document.querySelectorAll("[data-vol]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const val = Number(btn.getAttribute("data-vol"));
+          state.volDragging = false;
+          $("vol-slider").value = String(val);
+          renderVolumeBadge(val);
+          commitVolume({ volume: val }, true);
+        });
+      });
+      document.querySelectorAll("[data-vol-reset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.volDragging = false;
+          $("vol-slider").value = String(state.defaultVolume);
+          renderVolumeBadge(state.defaultVolume);
+          commitVolume({ reset: true }, true);
         });
       });
 

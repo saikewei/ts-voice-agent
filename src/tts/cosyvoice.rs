@@ -11,6 +11,8 @@ use uuid::Uuid;
 use super::{TtsProvider, TtsVoiceOverride};
 use crate::config::Config;
 
+const COSYVOICE_NEUTRAL_VOLUME: u8 = 50;
+
 /// DashScope CosyVoice full-duplex streaming WebSocket TTS provider.
 pub struct CosyVoiceTts {
     api_key: String,
@@ -18,7 +20,6 @@ pub struct CosyVoiceTts {
     model: String,
     voice: String,
     sample_rate: u32,
-    volume: u8,
     rate: f32,
 }
 
@@ -35,7 +36,6 @@ impl CosyVoiceTts {
             model: cfg.tts_model.clone(),
             voice: cfg.tts_voice.clone(),
             sample_rate: cfg.tts_sample_rate,
-            volume: cfg.tts_volume,
             rate: cfg.tts_rate,
         })
     }
@@ -71,7 +71,7 @@ impl CosyVoiceTts {
                     "voice": voice,
                     "format": "pcm",
                     "sample_rate": self.sample_rate,
-                    "volume": self.volume,
+                    "volume": COSYVOICE_NEUTRAL_VOLUME,
                     "rate": self.rate,
                     "pitch": 1.0,
                     "enable_ssml": false
@@ -302,6 +302,7 @@ mod tests {
     fn builds_valid_cosyvoice_frames() {
         let mut cfg = Config::for_tests();
         cfg.dashscope_api_key = Some("test-key".to_string());
+        cfg.tts_volume = 85;
         let tts = CosyVoiceTts::new(&cfg).unwrap();
 
         let run = tts.build_run_task_json("tid-1", None);
@@ -310,6 +311,7 @@ mod tests {
         assert_eq!(run["payload"]["parameters"]["voice"], "longxiaochun_v2");
         assert_eq!(run["payload"]["parameters"]["format"], "pcm");
         assert_eq!(run["payload"]["parameters"]["sample_rate"], 48000);
+        assert_eq!(run["payload"]["parameters"]["volume"], 50);
 
         let override_cfg = TtsVoiceOverride {
             model: Some("cosyvoice-v3-flash".to_string()),

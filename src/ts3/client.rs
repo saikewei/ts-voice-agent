@@ -30,7 +30,9 @@ use crate::state::{
     validate_ts_nickname, AgentActivity, AppState, ChannelClientInfo, ControlCommand,
     IdentityUpdated, RedactedIdentity, RuntimeSwitches,
 };
-use crate::ts3::commands::{help_text, parse_chat_command, ChatCommand, ChatReplyTarget};
+use crate::ts3::commands::{
+    help_text, parse_chat_command, parse_volume_arg, ChatCommand, ChatReplyTarget,
+};
 use crate::ts3::identity as ts_identity;
 use crate::ts3::tracker::{ClientTracker, IncomingTextMessage};
 use crate::tts::cosyvoice::CosyVoiceTts;
@@ -366,6 +368,7 @@ async fn run_session(
     let playback = Arc::new(PlaybackHandle::spawn(
         outbound_tx,
         Arc::clone(playback_is_playing),
+        Arc::clone(&ai.state.volume),
     ));
 
     let mut tracker = ClientTracker::new();
@@ -1041,6 +1044,40 @@ fn handle_chat_command(
                 NickChangeReply::Chat(reply_target),
             );
         }
+        ChatCommand::SetVolume { arg } => {
+            let cur = ai.state.volume();
+            let def = ai.state.default_volume;
+            let Some(raw) = arg.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    &format!(
+                        "🔊 当前音量：{cur} / 100（默认 {def}）。用法：#vol <0~100 | +10 | -10 | up | down | mute | reset>"
+                    ),
+                );
+                return;
+            };
+            match parse_volume_arg(raw, cur, def) {
+                Ok(next) => {
+                    let applied = ai.state.set_volume(next);
+                    tracing::info!(
+                        prev = cur,
+                        volume = applied,
+                        invoker = %msg.invoker_name,
+                        "updated playback volume via chat command"
+                    );
+                    let reply = if applied == 0 {
+                        format!("🔇 音量已设为 0 / 100（静音，原 {cur}）。")
+                    } else {
+                        format!("🔊 音量已调整为 {applied} / 100（原 {cur}，实时生效）。")
+                    };
+                    send_reply_text(con, reply_target, &reply);
+                }
+                Err(err) => {
+                    send_reply_text(con, reply_target, &format!("❌ {err}"));
+                }
+            }
+        }
         ChatCommand::Clone { target, alias } => {
             let clients = tracker.own_channel_clients();
             let resolved = match target.as_deref() {
@@ -1280,7 +1317,7 @@ fn handle_perception_event(
             };
 
             if should_chime {
-                playback.play_chime(&ai.wake_chime.frames, "wake_chime");
+                playback.play_chime(&ai.wake_chime, "wake_chime");
             } else if interrupted_playback {
                 playback.stop();
             }
@@ -1404,11 +1441,11 @@ fn spawn_ai_turn_task(
         let tts_started = Arc::new(AtomicBool::new(false));
         let tts_started_tool = Arc::clone(&tts_started);
         let pb_tool = Arc::clone(&playback);
-        let thinking_frames = Arc::clone(&ai.thinking_chime.frames);
+        let thinking_chime = ai.thinking_chime.clone();
 
         let llm_fut = llm.run_turn(input, meta, session, sentence_tx, move || {
             if !tts_started_tool.load(Ordering::SeqCst) {
-                pb_tool.play_chime(&thinking_frames, "thinking_chime");
+                pb_tool.play_chime(&thinking_chime, "thinking_chime");
             }
         });
 
@@ -1564,7 +1601,7 @@ fn spawn_speak_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let Some(tts) = &ai.tts else {
-            playback.play_chime(&ai.wake_chime.frames, "fallback_chime");
+            playback.play_chime(&ai.wake_chime, "fallback_chime");
             ai.state.push_turn(
                 speaker,
                 trigger,

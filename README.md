@@ -141,6 +141,7 @@ Send `#`-prefixed commands in the bot's TS3 channel or private chat. Only `#` is
 | `#theater [topic]` | `#skit`, `#crosstalk`, `#剧场`, `#小剧场`, `#相声`, `#演` | Ask the AI to perform a short crosstalk or channel mini-theater using available voices | `#theater`<br>`#theater gaming night` |
 | `#delvoice <alias>` | `#deletevoice`, `#删除音色` | Delete a cloned voice locally and from DashScope | `#delvoice ali` |
 | `#nick <name\|reset>` | `#nickname`, `#rename`, `#改名`, `#昵称` | Temporarily change the bot's TS3 nickname (3-30 chars; resets to `TS_NICKNAME` on restart) | `#nick XiaoAi 2.0`<br>`#nick reset` |
+| `#vol [value\|+N\|-N\|up\|down\|mute\|reset]` | `#volume`, `#音量` | Show or adjust live playback volume (`0..=100`, default `50`; takes effect immediately per frame) | `#vol`<br>`#vol 80`<br>`#vol +10` |
 | `#stop` | `#闭嘴`, `#停止` | Abort active turn and stop audio playback immediately | `#stop` |
 | `#clear` | `#清空`, `#重置` | Clear conversation session context (`previous_response_id` & compacted summary) | `#clear` |
 | `#help` | `#帮助`, `#指令` | Display chat command reference | `#help` |
@@ -162,6 +163,7 @@ When `TS_WEB_ENABLED=true`, the embedded Axum UI is served on `TS_WEB_LISTEN` (b
 
 - `GET /` — Single-page Web Console
 - `GET /api/status` & `POST /api/switches` — Live connection/memory telemetry and runtime feature switches
+- `POST /api/volume` — Adjust live playback volume (`0..=100`, `delta`, or `reset: true`)
 - `POST /api/nickname` — Live non-persistent TS3 nickname update (`{"nickname":"..."}` or `"reset"`)
 - `POST /api/identity` — Regenerate or import a persistent TS3 identity UID (`.ini`, `counterV...`, or JSON) and immediately reconnect
 - `POST /api/stop`, `POST /api/speak`, `POST /api/ask` — Playback stop, direct TTS speak (with optional `voice`), and simulated AI turn

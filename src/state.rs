@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -240,6 +240,8 @@ pub struct AppState {
     pub tts_configured: bool,
     pub tts_model: String,
     pub tts_voice: String,
+    pub default_volume: u8,
+    pub volume: Arc<AtomicU8>,
     pub default_nickname: String,
     pub identity_security_level: u8,
     pub control_tx: mpsc::Sender<ControlCommand>,
@@ -264,6 +266,7 @@ impl AppState {
         tts_configured: bool,
         control_tx: mpsc::Sender<ControlCommand>,
     ) -> Self {
+        let default_volume = cfg.tts_volume.min(100);
         Self {
             started_at: Instant::now(),
             switches,
@@ -278,6 +281,8 @@ impl AppState {
             tts_configured,
             tts_model: cfg.tts_model.clone(),
             tts_voice: cfg.tts_voice.clone(),
+            default_volume,
+            volume: Arc::new(AtomicU8::new(default_volume)),
             default_nickname: cfg.nickname.clone(),
             identity_security_level: cfg.identity_security_level,
             control_tx,
@@ -413,6 +418,16 @@ impl AppState {
         let mut guard = self.conn.lock().expect("conn snapshot lock poisoned");
         guard.uid = uid;
         guard.identity_level = identity_level;
+    }
+
+    pub fn volume(&self) -> u8 {
+        self.volume.load(Ordering::Relaxed)
+    }
+
+    pub fn set_volume(&self, vol: u8) -> u8 {
+        let clamped = vol.min(100);
+        self.volume.store(clamped, Ordering::Relaxed);
+        clamped
     }
 }
 
