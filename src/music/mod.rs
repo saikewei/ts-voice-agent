@@ -735,6 +735,50 @@ fn json_to_u64(val: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UpMatchKind {
+    None,
+    Fuzzy,
+    Exact,
+}
+
+fn compact_uploader_text(raw: &str) -> String {
+    raw.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '_' | '-' | '·' | '・' | '/' | '.' | '（' | '）' | '(' | ')'
+                )
+        })
+        .collect()
+}
+
+fn match_uploader_tier(author: &str, mid_str: &str, label: &str) -> UpMatchKind {
+    let lbl_trim = label.trim();
+    if lbl_trim.is_empty() {
+        return UpMatchKind::None;
+    }
+    let author_lower = author.trim().to_lowercase();
+    let lbl_lower = lbl_trim.to_lowercase();
+
+    if mid_str == lbl_lower || author_lower == lbl_lower {
+        return UpMatchKind::Exact;
+    }
+    if author_lower.contains(&lbl_lower) {
+        return UpMatchKind::Fuzzy;
+    }
+
+    let lbl_compact = compact_uploader_text(lbl_trim);
+    if lbl_compact.chars().count() >= 2 && compact_uploader_text(author).contains(&lbl_compact) {
+        return UpMatchKind::Fuzzy;
+    }
+
+    UpMatchKind::None
+}
+
 /// Rank and filter Bilibili video candidates favoring clean MVs and user-preferred uploaders.
 pub fn rank_music_candidates(
     candidates: Vec<BiliVideoCandidate>,
@@ -742,12 +786,11 @@ pub fn rank_music_candidates(
     preferred_ups: &[PreferredUp],
 ) -> Vec<BiliVideoCandidate> {
     let query_lower = opts.query.to_ascii_lowercase();
-    let requested_up_lower = opts
+    let requested_up = opts
         .up_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .filter(|s| !s.is_empty());
 
     let tokens: Vec<String> = query_lower
         .split_whitespace()
@@ -767,21 +810,24 @@ pub fn rank_music_candidates(
         let mid_str = item.mid.to_string();
         let combined_lower = format!("{title_lower} {author_lower}");
 
-        let is_pref_up = preferred_ups.iter().any(|u| {
-            let lbl = u.label.trim().to_ascii_lowercase();
-            !lbl.is_empty()
-                && (author_lower == lbl || author_lower.contains(&lbl) || mid_str == lbl)
-        });
-        item.preferred_up = is_pref_up;
+        let pref_match = preferred_ups
+            .iter()
+            .map(|u| match_uploader_tier(&item.author, &mid_str, &u.label))
+            .max()
+            .unwrap_or(UpMatchKind::None);
+        item.preferred_up = pref_match != UpMatchKind::None;
 
-        let mut score = 0.0_f64;
-        if is_pref_up {
-            score += 100.0;
-        }
-        if let Some(up_q) = &requested_up_lower {
-            if author_lower.contains(up_q) || mid_str == *up_q {
-                score += 120.0;
-            }
+        let mut score = match pref_match {
+            UpMatchKind::Exact => 100.0,
+            UpMatchKind::Fuzzy => 70.0,
+            UpMatchKind::None => 0.0,
+        };
+        if let Some(up_q) = requested_up {
+            score += match match_uploader_tier(&item.author, &mid_str, up_q) {
+                UpMatchKind::Exact => 120.0,
+                UpMatchKind::Fuzzy => 85.0,
+                UpMatchKind::None => 0.0,
+            };
         }
 
         // Music zone & MV subzone bonuses
@@ -1601,6 +1647,62 @@ mod tests {
         assert_eq!(ranked[0].bvid, "BV1mv00000003");
         assert!(ranked[0].preferred_up);
         assert!(ranked[0].score > ranked[1].score);
+    }
+
+    #[test]
+    fn rank_candidates_scores_exact_above_fuzzy_above_unmatched() {
+        let make_cand = |bvid: &str, author: &str, play: u64| BiliVideoCandidate {
+            bvid: bvid.to_string(),
+            title: "周杰伦 晴天 官方MV 4K".to_string(),
+            author: author.to_string(),
+            mid: 1000,
+            duration: "4:30".to_string(),
+            duration_secs: 270,
+            play,
+            typename: "MV".to_string(),
+            typeid: "193".to_string(),
+            preferred_up: false,
+            score: 0.0,
+        };
+
+        let candidates = vec![
+            make_cand("BV1other00001", "音乐", 1_000_000),
+            make_cand("BV1fuzzy00002", "J.L.R.S.小号", 50_000),
+            make_cand("BV1exact00003", "JLRS", 50_000),
+            make_cand("BV1fuzzy00004", "JLRS-4K搬运", 80_000),
+        ];
+
+        let opts = MusicSearchOptions {
+            query: "周杰伦 晴天".to_string(),
+            prefer_mv: true,
+            up_name: None,
+            allow_cover_or_live: false,
+            allow_long_mix: false,
+        };
+        let ranked = rank_music_candidates(
+            candidates,
+            &opts,
+            &[
+                PreferredUp {
+                    label: "音乐私藏馆".to_string(),
+                    added_at_cst: "2026-12-09 11:30:00".to_string(),
+                },
+                PreferredUp {
+                    label: "JLRS".to_string(),
+                    added_at_cst: "2026-12-09 11:30:00".to_string(),
+                },
+            ],
+        );
+
+        assert_eq!(ranked[0].bvid, "BV1exact00003");
+        assert!(ranked[0].preferred_up);
+        assert!(ranked[1].bvid == "BV1fuzzy00004" || ranked[1].bvid == "BV1fuzzy00002");
+        assert!(ranked[1].preferred_up);
+        assert!(ranked[2].preferred_up);
+        assert_eq!(ranked[3].bvid, "BV1other00001");
+        assert!(!ranked[3].preferred_up);
+        assert!(ranked[0].score > ranked[1].score);
+        assert!(ranked[1].score > ranked[3].score);
     }
 
     #[tokio::test]
