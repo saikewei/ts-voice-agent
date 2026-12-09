@@ -1729,4 +1729,66 @@ mod tests {
         assert!(reranked[0].preferred_up);
         assert_eq!(reranked[0].author, target_up);
     }
+
+    #[tokio::test]
+    #[ignore = "writes TS_SEED_PREFERRED_UPS labels into the configured Redis store; run manually with --ignored"]
+    async fn live_seed_preferred_ups_to_store() {
+        let raw = std::env::var("TS_SEED_PREFERRED_UPS")
+            .expect("TS_SEED_PREFERRED_UPS must be set (comma-separated uploader labels)");
+        let labels: Vec<String> = raw
+            .split([',', '，', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            !labels.is_empty(),
+            "TS_SEED_PREFERRED_UPS must contain at least one non-empty label"
+        );
+
+        let cfg = Config::load(None).expect("Config::load should succeed");
+        let store = build_music_store(&cfg)
+            .await
+            .expect("build_music_store should connect cleanly");
+        assert_eq!(
+            store.backend_name(),
+            "redis",
+            "expected Redis backend so preferred uploaders persist remotely"
+        );
+
+        let (tx, _rx) = mpsc::channel(4);
+        let mgr = MusicManager::new(&cfg, Arc::clone(&store), tx)
+            .await
+            .expect("MusicManager::new should load existing Redis state");
+
+        for label in &labels {
+            let added = mgr
+                .add_preferred_up(label)
+                .await
+                .expect("add_preferred_up should succeed");
+            println!(
+                "seeded_up={label} status={}",
+                if added { "added" } else { "already_present" }
+            );
+        }
+
+        let persisted = store
+            .list_preferred_ups()
+            .await
+            .expect("list_preferred_ups should read back from Redis")
+            .unwrap_or_default();
+        for label in &labels {
+            assert!(
+                persisted
+                    .iter()
+                    .any(|u| u.label.eq_ignore_ascii_case(label)),
+                "expected '{label}' to be persisted in Redis"
+            );
+        }
+        let persisted_labels: Vec<&str> = persisted.iter().map(|u| u.label.as_str()).collect();
+        println!(
+            "backend={} preferred_ups={persisted_labels:?}",
+            store.backend_name()
+        );
+    }
 }

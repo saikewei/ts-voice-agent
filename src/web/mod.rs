@@ -1745,7 +1745,7 @@ mod tests {
             (texts, refreshed)
         });
 
-        // 1. Verify default seeded preferred UPs, then add and delete a custom UP
+        // 1. Verify preferred UPs start empty by default, then add and delete a custom UP
         let initial_snap = router
             .clone()
             .oneshot(
@@ -1761,8 +1761,10 @@ mod tests {
             .await
             .unwrap();
         let initial_json: serde_json::Value = serde_json::from_slice(&initial_bytes).unwrap();
-        assert_eq!(initial_json["preferred_ups"][0]["label"], "音乐私藏馆");
-        assert_eq!(initial_json["preferred_ups"][1]["label"], "JLRS");
+        assert_eq!(
+            initial_json["preferred_ups"].as_array().map(Vec::len),
+            Some(0)
+        );
 
         let add_up = router
             .clone()
