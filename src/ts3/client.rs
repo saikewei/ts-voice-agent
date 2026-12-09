@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 use crate::health;
 use crate::llm::{split_spoken_segments, LlmClient, SpokenSegment, TurnInput, TurnMetadata};
+use crate::music::{build_music_store, MusicControlAction, MusicManager, MusicSearchOptions};
 use crate::reminder::{build_reminder_store, spawn_reminder_scheduler, Reminder};
 use crate::state::{
     validate_ts_nickname, AgentActivity, AppState, ChannelClientInfo, ControlCommand,
@@ -95,6 +96,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::clone(&channel_history),
     )?;
 
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(32);
     let reminders = build_reminder_store(&cfg).await?;
     let voice_store = build_voice_store(&cfg).await?;
     let voice_manager = Arc::new(VoiceManager::from_config(
@@ -103,17 +105,19 @@ pub async fn run(cfg: Config) -> Result<()> {
         rolling_bank,
         Arc::clone(&switches),
     )?);
+    let music_store = build_music_store(&cfg).await?;
+    let music_manager = Arc::new(MusicManager::new(&cfg, music_store, control_tx.clone()).await?);
     let llm = LlmClient::new(
         &cfg,
         Arc::clone(&reminders),
         Arc::clone(&voice_manager),
+        Arc::clone(&music_manager),
         Arc::clone(&channel_history),
     )?
     .map(Arc::new);
     let tts: Option<Arc<dyn TtsProvider>> =
         CosyVoiceTts::new(&cfg).map(|p| Arc::new(p) as Arc<dyn TtsProvider>);
 
-    let (control_tx, mut control_rx) = mpsc::channel::<ControlCommand>(32);
     let app_state = AppState::new(
         &cfg,
         uid,
@@ -122,6 +126,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         Arc::clone(&active_decoders),
         Arc::clone(&reminders),
         Arc::clone(&voice_manager),
+        Arc::clone(&music_manager),
         channel_history,
         llm.is_some(),
         tts.is_some(),
@@ -235,6 +240,9 @@ pub async fn run(cfg: Config) -> Result<()> {
                         }
                         Some(ControlCommand::SetNickname { reply, .. }) => {
                             let _ = reply.send(Err("TS3 当前未连接，无法实时改名".to_string()));
+                        }
+                        Some(ControlCommand::SendChannelText { reply, .. }) => {
+                            let _ = reply.send(Err("TS3 当前未连接，无法发送频道指令".to_string()));
                         }
                         Some(ControlCommand::ClearContext) => {
                             ai.state
@@ -568,6 +576,20 @@ async fn run_session(
                         break Ok(SessionExit::ReconnectImmediate);
                     }
                 }
+                ControlCommand::SendChannelText { text, reply } => {
+                    if is_connected {
+                        send_channel_text(&mut con, &text);
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        let _ = reply.send(Err("TS3 当前未连接，无法发送频道指令".to_string()));
+                    }
+                }
+                ControlCommand::RefreshIgnoredAudioClients => {
+                    let clients = tracker.own_channel_clients();
+                    let ignored_ids =
+                        collect_ignored_audio_clients(&ai.state.music_manager, &clients);
+                    perception.set_ignored_audio_clients(ignored_ids);
+                }
                 ControlCommand::CompactContext => {
                     maybe_spawn_compaction(ai, true);
                 }
@@ -614,6 +636,9 @@ async fn run_session(
                             .collect();
                         ai.state.voice_manager.bank.sync_nicknames(&sync_pairs);
                         ai.state.channel_history.sync_nicknames(&sync_pairs);
+                        let ignored_ids =
+                            collect_ignored_audio_clients(&ai.state.music_manager, &clients);
+                        perception.set_ignored_audio_clients(ignored_ids);
 
                         if first_connect {
                             is_connected = true;
@@ -809,6 +834,14 @@ fn abort_active_turn(active_turn: &mut Option<JoinHandle<()>>) {
     if let Some(handle) = active_turn.take() {
         handle.abort();
     }
+}
+
+fn collect_ignored_audio_clients(mm: &MusicManager, clients: &[ChannelClientInfo]) -> HashSet<u16> {
+    clients
+        .iter()
+        .filter(|c| mm.matches_music_bot_nickname(&c.nickname))
+        .map(|c| c.client_id)
+        .collect()
 }
 
 fn send_channel_text(con: &mut Connection, message: &str) {
@@ -1196,6 +1229,144 @@ fn handle_chat_command(
                 None,
                 TurnInput::Text(text),
             ));
+        }
+        ChatCommand::PlaySong { query } => {
+            let Some(query) = query
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "用法：#song <歌名或歌手>（示例：#song 周杰伦 晴天）",
+                );
+                return;
+            };
+            let mm = Arc::clone(&ai.state.music_manager);
+            let tx = chat_reply_tx.clone();
+            let requester = msg.invoker_name;
+            tokio::spawn(async move {
+                let text = match mm
+                    .search_music(MusicSearchOptions {
+                        query: query.clone(),
+                        prefer_mv: true,
+                        up_name: None,
+                        allow_cover_or_live: false,
+                        allow_long_mix: false,
+                    })
+                    .await
+                {
+                    Ok(cands) => {
+                        if let Some(top) = cands.first() {
+                            match mm.play_bvid(&top.bvid, &requester, true).await {
+                                Ok(rec) => format!(
+                                    "🎵 已点播：{}（UP主：{}，时长：{}，{}）",
+                                    rec.title, rec.author, rec.duration, rec.bvid
+                                ),
+                                Err(err) => format!("❌ 点歌失败：{err}"),
+                            }
+                        } else {
+                            format!("未在 B 站搜到与「{query}」匹配的歌曲视频。")
+                        }
+                    }
+                    Err(err) => format!("❌ 搜索 B 站失败：{err}"),
+                };
+                let _ = tx.send((reply_target, text));
+            });
+        }
+        ChatCommand::MusicControl { action } => {
+            let Some(raw) = action
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "用法：#mctrl <pause|play|next|stop|clear>（或直接用 #暂停音乐 / #继续播放 / #切歌 / #停止音乐）",
+                );
+                return;
+            };
+            let Some(parsed) = MusicControlAction::parse_action(&raw) else {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    &format!(
+                        "❌ 不支持的音响指令「{raw}」，可选：pause / play / next / stop / clear"
+                    ),
+                );
+                return;
+            };
+            let mm = Arc::clone(&ai.state.music_manager);
+            let tx = chat_reply_tx.clone();
+            tokio::spawn(async move {
+                let text = match mm.control_playback(parsed).await {
+                    Ok(sent) => format!("🎶 已向频道音响发送「{}」({sent})。", parsed.label_zh()),
+                    Err(err) => format!("❌ 控制音响失败：{err}"),
+                };
+                let _ = tx.send((reply_target, text));
+            });
+        }
+        ChatCommand::BiliUp { subcommand, target } => {
+            let sub = subcommand
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            let mm = Arc::clone(&ai.state.music_manager);
+            let tx = chat_reply_tx.clone();
+            tokio::spawn(async move {
+                let text = match sub.as_str() {
+                    "list" | "ls" | "查看" => {
+                        let ups = mm.preferred_ups();
+                        if ups.is_empty() {
+                            "⭐ 暂未配置优先 MV UP 主。可用 #biliup add <UP主名或UID> 添加。"
+                                .to_string()
+                        } else {
+                            let names: Vec<String> = ups.into_iter().map(|u| u.label).collect();
+                            format!(
+                                "⭐ 优先推荐的 MV UP 主（{}）：{}",
+                                names.len(),
+                                names.join("、")
+                            )
+                        }
+                    }
+                    "add" | "添加" | "收藏" => {
+                        let Some(label) =
+                            target.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        else {
+                            let _ = tx.send((
+                                reply_target,
+                                "用法：#biliup add <UP主昵称或UID>".to_string(),
+                            ));
+                            return;
+                        };
+                        match mm.add_preferred_up(label).await {
+                            Ok(true) => format!("⭐ 已将「{label}」加入优先 MV UP 主列表。"),
+                            Ok(false) => format!("「{label}」已在优先 MV UP 主列表中。"),
+                            Err(err) => format!("❌ 添加失败：{err}"),
+                        }
+                    }
+                    "del" | "delete" | "rm" | "remove" | "删除" | "取消" => {
+                        let Some(label) =
+                            target.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        else {
+                            let _ = tx.send((
+                                reply_target,
+                                "用法：#biliup del <UP主昵称或UID>".to_string(),
+                            ));
+                            return;
+                        };
+                        match mm.remove_preferred_up(label).await {
+                            Ok(true) => format!("🗑️ 已将「{label}」从优先 MV UP 主列表中移除。"),
+                            Ok(false) => format!("优先列表中未找到「{label}」。"),
+                            Err(err) => format!("❌ 移除失败：{err}"),
+                        }
+                    }
+                    _ => "用法：#biliup <list | add <UP主名> | del <UP主名>>".to_string(),
+                };
+                let _ = tx.send((reply_target, text));
+            });
         }
         ChatCommand::Unknown(cmd_name) => {
             send_reply_text(

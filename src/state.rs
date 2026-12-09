@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::audio::history::ChannelAudioHistory;
 use crate::config::Config;
 use crate::llm::{ContextSnapshot, SessionContext};
+use crate::music::MusicManager;
 use crate::reminder::{format_cst, ReminderStore};
 use crate::voice::VoiceManager;
 
@@ -220,6 +221,11 @@ pub enum ControlCommand {
         identity: RedactedIdentity,
         reply: oneshot::Sender<std::result::Result<IdentityUpdated, String>>,
     },
+    SendChannelText {
+        text: String,
+        reply: oneshot::Sender<std::result::Result<(), String>>,
+    },
+    RefreshIgnoredAudioClients,
     ClearContext,
     CompactContext,
 }
@@ -232,6 +238,7 @@ pub struct AppState {
     pub active_decoders: Arc<AtomicUsize>,
     pub reminders: Arc<dyn ReminderStore>,
     pub voice_manager: Arc<VoiceManager>,
+    pub music_manager: Arc<MusicManager>,
     pub channel_history: Arc<ChannelAudioHistory>,
     pub keywords_path: PathBuf,
     pub kws_model_dir: PathBuf,
@@ -261,6 +268,7 @@ impl AppState {
         active_decoders: Arc<AtomicUsize>,
         reminders: Arc<dyn ReminderStore>,
         voice_manager: Arc<VoiceManager>,
+        music_manager: Arc<MusicManager>,
         channel_history: Arc<ChannelAudioHistory>,
         llm_configured: bool,
         tts_configured: bool,
@@ -273,6 +281,7 @@ impl AppState {
             active_decoders,
             reminders,
             voice_manager,
+            music_manager,
             channel_history,
             keywords_path: cfg.kws_keywords_path.clone(),
             kws_model_dir: cfg.resolved_kws_model_dir(),

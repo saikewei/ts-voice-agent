@@ -12,11 +12,12 @@ use crate::audio::history::ChannelAudioHistory;
 use crate::audio::wav::pcm16_to_wav_data_uri;
 use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
+use crate::music::{candidate_to_json, MusicControlAction, MusicManager, MusicSearchOptions};
 use crate::reminder::{beijing_now, parse_due_time_cst, ReminderStore};
 use crate::state::ChannelClientInfo;
 use crate::voice::{resolve_channel_client, VoiceManager};
 
-const MAX_TOOL_ROUNDS: usize = 3;
+const MAX_TOOL_ROUNDS: usize = 4;
 const SOFT_COMMA_SPLIT_CHARS: usize = 18;
 
 /// Input payload for a single LLM turn.
@@ -435,6 +436,7 @@ pub struct LlmClient {
     enable_thinking: bool,
     reminders: Arc<dyn ReminderStore>,
     voice_manager: Arc<VoiceManager>,
+    music_manager: Arc<MusicManager>,
     channel_history: Arc<ChannelAudioHistory>,
 }
 
@@ -443,6 +445,7 @@ impl LlmClient {
         cfg: &Config,
         reminders: Arc<dyn ReminderStore>,
         voice_manager: Arc<VoiceManager>,
+        music_manager: Arc<MusicManager>,
         channel_history: Arc<ChannelAudioHistory>,
     ) -> Result<Option<Self>> {
         let Some(api_key) = cfg.dashscope_api_key.clone() else {
@@ -463,6 +466,7 @@ impl LlmClient {
             enable_thinking: cfg.llm_enable_thinking,
             reminders,
             voice_manager,
+            music_manager,
             channel_history,
         }))
     }
@@ -508,7 +512,7 @@ impl LlmClient {
         let mut instructions = format!(
             "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻、频道最近录音或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；当用户询问或提及频道里刚才聊的内容（如“我们刚刚在聊什么”“刚才谁说了什么”“你怎么看刚才的讨论”“接着刚才的话题聊聊”等需要了解近期频道对话的场景）时，必须调用 read_recent_channel_audio 工具听取近期录音后再回答；严禁未调用工具就口头假装操作成功或凭空猜测大家聊过什么；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
+             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻、频道最近录音、B站搜歌点歌/音响控制或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；当用户询问或提及频道里刚才聊的内容（如“我们刚刚在聊什么”“刚才谁说了什么”“你怎么看刚才的讨论”“接着刚才的话题聊聊”等需要了解近期频道对话的场景）时，必须调用 read_recent_channel_audio 工具听取近期录音后再回答；当用户想点歌或放歌（如“放一首周杰伦的晴天”“搜某某UP主的MV”）时，必须先调用 search_bilibili_music 检索，优先挑选 preferred_up 为 true 或干净高分 MV 候选，再调用 play_bilibili_video 传入搜索结果中的精确 bvid 发送给频道音响机器人（严禁凭记忆编造 BV 号；若用户紧接着说“换一个版本 / 放第二个”，直接从刚才搜到的候选中选另一个 bvid 调用 play_bilibili_video）；点播成功后只需一句话极简确认以免盖过前奏；当用户要求控制频道音响机器人（暂停音乐、继续播放、停止放歌、切歌/下一首、清空歌单）时，必须调用 control_music_bot；当用户想收藏/移除/查看优先推荐的 MV UP 主时，调用 manage_preferred_music_up；严禁未调用工具就口头假装操作成功或凭空猜测大家聊过什么；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
              2. 单轮临时用某个音色说话与自由多音色切换：日常普通问答不要输出任何 <voice:...> 标签，保持 1 到 3 句简洁口语；当用户要求仅在本轮用某人声音说话（如“用张三的声音夸我一句”），或要求表演双人对口相声、频道小剧场、多角色演绎、旁白加角色模仿时，不要调用工具，直接在口语台词前插入 <voice:音色名>（如 <voice:张三>你这把操作有点下饭。<voice:李四>那必须的！<voice:default>我来当裁判）。标签内必须填“可用音色”里的精确名字（不要写 [来自...]）或 default，且 > 后不要加冒号，一般 1 到 8 句对白即可。\n\
              3. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼，除 <voice:...> 和末尾 <memo>...</memo> 标签外，禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
              4. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
@@ -689,6 +693,19 @@ impl LlmClient {
                             execute_channel_audio_tool(&self.channel_history, &meta, &fc.arguments);
                         (out.output_json, out.attached_user_item)
                     }
+                    "search_bilibili_music"
+                    | "play_bilibili_video"
+                    | "control_music_bot"
+                    | "manage_preferred_music_up" => (
+                        execute_music_tool(
+                            &self.music_manager,
+                            &meta.speaker,
+                            &fc.name,
+                            &fc.arguments,
+                        )
+                        .await,
+                        None,
+                    ),
                     _ => (
                         execute_voice_tool(&self.voice_manager, &meta, &fc.name, &fc.arguments)
                             .await,
@@ -1257,6 +1274,92 @@ fn build_responses_tools(include_web_search: bool, max_history_secs: u64) -> Val
             }
         }
     }));
+    tools.push(json!({
+        "type": "function",
+        "name": "search_bilibili_music",
+        "description": "在B站检索音乐MV或歌曲视频，自动过滤过短切片和杂音并按用户收藏的MV UP主及MV分区加权排序，返回前5个带有真实bvid的候选结果。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "歌曲搜索词，建议包含歌手与歌名（如“周杰伦 晴天”或“陈奕迅 富士山下”）"
+                },
+                "prefer_mv": {
+                    "type": "boolean",
+                    "description": "是否优先搜索官方MV/音乐区MV（默认 true；若用户明确要现场/钢琴/翻唱则传 false）"
+                },
+                "up_name": {
+                    "type": "string",
+                    "description": "可选，用户指定的B站UP主昵称或UID"
+                },
+                "allow_cover_or_live": {
+                    "type": "boolean",
+                    "description": "当用户明确想听翻唱/Live现场版时设为 true（默认 false）"
+                },
+                "allow_long_mix": {
+                    "type": "boolean",
+                    "description": "当用户明确要求串烧、歌单合集或完整演唱会时设为 true（默认 false）"
+                }
+            },
+            "required": ["query"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "play_bilibili_video",
+        "description": "将经过检索验证的B站BV号发送给频道音响机器人（!b BV号）立即播放。bvid必须来自 search_bilibili_music 返回的真实候选，严禁编造。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "bvid": {
+                    "type": "string",
+                    "description": "目标视频的精确BV号（形如 BV1xx411c7mD，必须出自搜索候选或最近播放）"
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "可选，简短说明选择该版本的原因"
+                }
+            },
+            "required": ["bvid"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "control_music_bot",
+        "description": "向频道里的音响机器人发送播放控制指令：暂停、继续播放、停止、切下一首或清空队列。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["pause", "resume", "stop", "next", "clear"],
+                    "description": "控制动作：pause 暂停，resume 继续/恢复播放，stop 停止，next 切下一首，clear 清空队列"
+                }
+            },
+            "required": ["action"]
+        }
+    }));
+    tools.push(json!({
+        "type": "function",
+        "name": "manage_preferred_music_up",
+        "description": "管理优先推荐的B站MV UP主收藏列表：添加（可留空以收藏最近刚点播那首歌的UP主）、移除或查看列表。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "remove", "list"],
+                    "description": "操作类型：add 添加，remove 移除，list 查看"
+                },
+                "up_name": {
+                    "type": "string",
+                    "description": "UP主昵称或UID；当 action 为 add 且留空时默认添加上一首点播歌曲的UP主"
+                }
+            },
+            "required": ["action"]
+        }
+    }));
 
     Value::Array(tools)
 }
@@ -1386,6 +1489,161 @@ async fn execute_reminder_tool(
             }
         }
         other => json!({ "error": format!("unknown tool: {other}") }).to_string(),
+    }
+}
+
+async fn execute_music_tool(
+    mm: &Arc<MusicManager>,
+    speaker: &str,
+    name: &str,
+    raw_args: &str,
+) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    match name {
+        "search_bilibili_music" => {
+            let Some(query) = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "error": "query is required" }).to_string();
+            };
+            let opts = MusicSearchOptions {
+                query: query.to_string(),
+                prefer_mv: args
+                    .get("prefer_mv")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                up_name: args
+                    .get("up_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                allow_cover_or_live: args
+                    .get("allow_cover_or_live")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                allow_long_mix: args
+                    .get("allow_long_mix")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            match mm.search_music(opts).await {
+                Ok(cands) => {
+                    let items: Vec<Value> = cands.iter().map(candidate_to_json).collect();
+                    json!({
+                        "ok": true,
+                        "count": items.len(),
+                        "candidates": items,
+                        "note": "请从 candidates 中挑选最合适的一条调用 play_bilibili_video(bvid)；其余候选可在用户要求换版本时直接使用。"
+                    })
+                    .to_string()
+                }
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            }
+        }
+        "play_bilibili_video" => {
+            let Some(bvid) = args
+                .get("bvid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "error": "bvid is required" }).to_string();
+            };
+            match mm.play_bvid(bvid, speaker, true).await {
+                Ok(rec) => json!({
+                    "ok": true,
+                    "played": rec,
+                    "reason": args.get("reason").and_then(Value::as_str)
+                })
+                .to_string(),
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            }
+        }
+        "control_music_bot" => {
+            let Some(raw_action) = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return json!({ "error": "action is required" }).to_string();
+            };
+            let Some(action) = MusicControlAction::parse_action(raw_action) else {
+                return json!({ "error": format!("unsupported action: {raw_action}") }).to_string();
+            };
+            match mm.control_playback(action).await {
+                Ok(sent_cmd) => json!({
+                    "ok": true,
+                    "action": action.label_zh(),
+                    "sent_command": sent_cmd
+                })
+                .to_string(),
+                Err(err) => json!({ "error": err.to_string() }).to_string(),
+            }
+        }
+        "manage_preferred_music_up" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            let up_name = args
+                .get("up_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            match action.as_str() {
+                "list" => json!({
+                    "ok": true,
+                    "preferred_ups": mm.preferred_ups()
+                })
+                .to_string(),
+                "add" => {
+                    let target = up_name.or_else(|| {
+                        mm.last_played()
+                            .map(|p| p.author)
+                            .filter(|a| !a.is_empty() && a != "-")
+                    });
+                    let Some(label) = target else {
+                        return json!({ "error": "请指定要收藏的UP主名称，或先点播一首歌后再收藏。" })
+                            .to_string();
+                    };
+                    match mm.add_preferred_up(&label).await {
+                        Ok(added) => json!({
+                            "ok": true,
+                            "added": added,
+                            "label": label,
+                            "preferred_ups": mm.preferred_ups()
+                        })
+                        .to_string(),
+                        Err(err) => json!({ "error": err.to_string() }).to_string(),
+                    }
+                }
+                "remove" => {
+                    let Some(label) = up_name else {
+                        return json!({ "error": "up_name is required for remove" }).to_string();
+                    };
+                    match mm.remove_preferred_up(&label).await {
+                        Ok(removed) => json!({
+                            "ok": true,
+                            "removed": removed,
+                            "label": label,
+                            "preferred_ups": mm.preferred_ups()
+                        })
+                        .to_string(),
+                        Err(err) => json!({ "error": err.to_string() }).to_string(),
+                    }
+                }
+                other => json!({ "error": format!("unsupported action: {other}") }).to_string(),
+            }
+        }
+        other => json!({ "error": format!("unknown music tool: {other}") }).to_string(),
     }
 }
 
@@ -1675,7 +1933,7 @@ mod tests {
         let input = vec![json!({ "role": "user", "content": "hi" })];
         let tools_with_search = build_responses_tools(true, 60);
         let arr = tools_with_search.as_array().expect("tools array");
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 14);
         assert_eq!(arr[0]["type"], "web_search");
         assert_eq!(arr[1]["type"], "function");
         assert_eq!(arr[1]["name"], "create_reminder");
@@ -1683,9 +1941,13 @@ mod tests {
         assert_eq!(arr[5]["name"], "clone_voice");
         assert_eq!(arr[8]["name"], "delete_voice");
         assert_eq!(arr[9]["name"], "read_recent_channel_audio");
+        assert_eq!(arr[10]["name"], "search_bilibili_music");
+        assert_eq!(arr[11]["name"], "play_bilibili_video");
+        assert_eq!(arr[12]["name"], "control_music_bot");
+        assert_eq!(arr[13]["name"], "manage_preferred_music_up");
 
         let tools_without_search = build_responses_tools(false, 60);
-        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(9));
+        assert_eq!(tools_without_search.as_array().map(Vec::len), Some(13));
 
         let stateful = build_responses_request_body(
             "qwen3.8-omni-flash",
@@ -1789,10 +2051,21 @@ mod tests {
             )
             .expect("VoiceManager::from_config"),
         );
+        let (music_ctrl_tx, _music_ctrl_rx) = mpsc::channel(4);
+        let music_manager = Arc::new(
+            MusicManager::new(
+                &cfg,
+                Arc::new(crate::music::MemoryMusicStore::default()),
+                music_ctrl_tx,
+            )
+            .await
+            .expect("MusicManager::new"),
+        );
         let llm = LlmClient::new(
             &cfg,
             Arc::clone(&store),
             voice_manager,
+            music_manager,
             Arc::new(ChannelAudioHistory::default()),
         )
         .expect("LlmClient::new")
@@ -2087,10 +2360,21 @@ mod tests {
             .expect("VoiceManager::from_config"),
         );
         let vm_handle = Arc::clone(&voice_manager);
+        let (music_ctrl_tx, _music_ctrl_rx) = mpsc::channel(4);
+        let music_manager = Arc::new(
+            MusicManager::new(
+                &cfg,
+                Arc::new(crate::music::MemoryMusicStore::default()),
+                music_ctrl_tx,
+            )
+            .await
+            .expect("MusicManager::new"),
+        );
         let llm = LlmClient::new(
             &cfg,
             reminder_store,
             voice_manager,
+            music_manager,
             Arc::new(ChannelAudioHistory::default()),
         )
         .expect("LlmClient::new")
@@ -2426,7 +2710,17 @@ mod tests {
             )
             .expect("VoiceManager::from_config"),
         );
-        let llm = LlmClient::new(&cfg, reminder_store, voice_manager, history)
+        let (music_ctrl_tx, _music_ctrl_rx) = mpsc::channel(4);
+        let music_manager = Arc::new(
+            MusicManager::new(
+                &cfg,
+                Arc::new(crate::music::MemoryMusicStore::default()),
+                music_ctrl_tx,
+            )
+            .await
+            .expect("MusicManager::new"),
+        );
+        let llm = LlmClient::new(&cfg, reminder_store, voice_manager, music_manager, history)
             .expect("LlmClient::new")
             .expect("DASHSCOPE_API_KEY must be set in .env");
 
@@ -2583,6 +2877,188 @@ mod tests {
         assert!(
             failures.is_empty(),
             "live channel audio tool probe failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Bilibili search + DashScope Responses API; run with cargo test -- --ignored live_dashscope_music_request_and_control_roundtrip --nocapture"]
+    async fn live_dashscope_music_request_and_control_roundtrip() {
+        use crate::config::Config;
+        use crate::music::{is_valid_bvid, MemoryMusicStore, MusicManager};
+        use crate::state::{ControlCommand, RuntimeSwitches};
+        use crate::voice::{MemoryVoiceStore, RollingSpeechBank};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cfg = Config::load(None).expect("Config::load should succeed");
+        let reminder_store: Arc<dyn ReminderStore> = Arc::new(MemoryReminderStore::default());
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::new(RuntimeSwitches::from_config(&cfg)),
+            )
+            .expect("VoiceManager::from_config"),
+        );
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlCommand>(32);
+        let sent_cmds = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sent_cmds_bg = Arc::clone(&sent_cmds);
+        tokio::spawn(async move {
+            while let Some(cmd) = ctrl_rx.recv().await {
+                if let ControlCommand::SendChannelText { text, reply } = cmd {
+                    sent_cmds_bg.lock().unwrap().push(text);
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        });
+
+        let music_manager = Arc::new(
+            MusicManager::new(&cfg, Arc::new(MemoryMusicStore::default()), ctrl_tx)
+                .await
+                .expect("MusicManager::new"),
+        );
+        let llm = LlmClient::new(
+            &cfg,
+            reminder_store,
+            voice_manager,
+            Arc::clone(&music_manager),
+            Arc::new(ChannelAudioHistory::default()),
+        )
+        .expect("LlmClient::new")
+        .expect("DASHSCOPE_API_KEY must be set in .env");
+
+        let meta = TurnMetadata {
+            speaker: "Tester".to_string(),
+            speaker_id: None,
+            channel_members: vec!["Tester".to_string(), "音响".to_string()],
+            channel_clients: Vec::new(),
+            bot_nickname: cfg.nickname.clone(),
+            enable_search: false,
+            channel_history_enabled: true,
+            history_cutoff_at: None,
+        };
+
+        let mut session = SessionContext::new(900, 20, 16_000);
+        let mut failures = Vec::new();
+
+        // Case 1: Request song ("点一首周杰伦的晴天")
+        let h1 = session.prepare_turn(Instant::now());
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let out1 = llm
+            .run_turn(
+                TurnInput::Text("点一首周杰伦的晴天".to_string()),
+                meta.clone(),
+                h1,
+                tx1,
+                || {},
+            )
+            .await
+            .expect("case 1 run_turn");
+        while rx1.recv().await.is_some() {}
+        session.record_turn(
+            out1.response_id.clone(),
+            out1.input_tokens,
+            out1.cleared_context,
+        );
+        let cmds_1 = sent_cmds.lock().unwrap().clone();
+        println!(
+            "[case 1] tools={:?} cmds={:?} reply={}",
+            out1.tools_used, cmds_1, out1.spoken_reply
+        );
+        if !out1.tools_used.iter().any(|t| t == "search_bilibili_music")
+            || !out1.tools_used.iter().any(|t| t == "play_bilibili_video")
+        {
+            failures.push(format!("case 1 missing music tools: {:?}", out1.tools_used));
+        }
+        let bv1 = cmds_1
+            .iter()
+            .find_map(|c| c.strip_prefix("!b ").map(str::to_string))
+            .filter(|b| is_valid_bvid(b));
+        if bv1.is_none() {
+            failures.push(format!("case 1 missing valid !b <bvid>: {:?}", cmds_1));
+        }
+
+        // Case 2: Switch version ("换一个版本") reusing search candidates in session
+        let prev_len = cmds_1.len();
+        let h2 = session.prepare_turn(Instant::now());
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let out2 = llm
+            .run_turn(
+                TurnInput::Text("这首不对，换一个版本放".to_string()),
+                meta.clone(),
+                h2,
+                tx2,
+                || {},
+            )
+            .await
+            .expect("case 2 run_turn");
+        while rx2.recv().await.is_some() {}
+        session.record_turn(
+            out2.response_id.clone(),
+            out2.input_tokens,
+            out2.cleared_context,
+        );
+        let cmds_2: Vec<String> = sent_cmds.lock().unwrap()[prev_len..].to_vec();
+        println!(
+            "[case 2] tools={:?} cmds={:?} reply={}",
+            out2.tools_used, cmds_2, out2.spoken_reply
+        );
+        let bv2 = cmds_2
+            .iter()
+            .find_map(|c| c.strip_prefix("!b ").map(str::to_string))
+            .filter(|b| is_valid_bvid(b));
+        if bv2.is_none() || bv2 == bv1 {
+            failures.push(format!(
+                "case 2 expected different valid !b <bvid>, bv1={bv1:?}, cmds_2={cmds_2:?}"
+            ));
+        }
+
+        // Case 3..6: Pause, Resume, Next, Stop playback controls
+        for (idx, (prompt, expected_cmd)) in [
+            ("把音乐暂停一下", "!pause"),
+            ("继续播放音乐", "!play"),
+            ("切下一首歌", "!next"),
+            ("把音乐停了", "!stop"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let before = sent_cmds.lock().unwrap().len();
+            let h = session.prepare_turn(Instant::now());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let out = llm
+                .run_turn(
+                    TurnInput::Text(prompt.to_string()),
+                    meta.clone(),
+                    h,
+                    tx,
+                    || {},
+                )
+                .await
+                .expect("control run_turn");
+            while rx.recv().await.is_some() {}
+            session.record_turn(out.response_id, out.input_tokens, out.cleared_context);
+            let emitted: Vec<String> = sent_cmds.lock().unwrap()[before..].to_vec();
+            println!(
+                "[case {}] prompt={prompt} tools={:?} cmds={:?} reply={}",
+                idx + 3,
+                out.tools_used,
+                emitted,
+                out.spoken_reply
+            );
+            if !emitted.iter().any(|c| c == expected_cmd) {
+                failures.push(format!(
+                    "case {} ({prompt}) expected {expected_cmd}, got {emitted:?}",
+                    idx + 3
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "live music request & control probe failures:\n{}",
             failures.join("\n")
         );
     }

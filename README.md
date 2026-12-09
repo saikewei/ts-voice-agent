@@ -21,6 +21,7 @@ An ultra-low-memory resident **TeamSpeak 3** voice AI assistant written in Rust.
 - **Streaming Neural TTS (`cosyvoice-v2` / `cosyvoice-v3-flash`)**: Streams sentences token-by-token over DashScope CosyVoice WebSocket and dynamically switches model/voice per turn—or seamlessly mid-reply using inline `<voice:alias>` / `<voice:default>` tags for two-person crosstalk and mini-theater skits.
 - **Multi-User Voice Cloning (`cosyvoice-v3-flash`)**: Keeps an in-RAM 15-second rolling speech ring buffer per active speaker (up to 8 LRU speakers, ~3.84 MB cap). Anyone in the TS3 channel can clone their own or another member's voice via natural speech, `#clone`, or the Web Console, with cloned voice metadata persisted in Redis (or in-memory fallback).
 - **Rolling Channel Discussion History (`read_recent_channel_audio`)**: Mixes non-whisper TS3 channel speech onto a fixed 60-second RAM-only timeline (~1.92 MB) with speaker turn tracking and silence-compressed WAV export so the AI can listen back on demand when asked *"What were we just talking about?"* or asked to weigh in on recent discussion.
+- **Voice-Driven Bilibili MV Requesting & Music Bot Control**: Searches Bilibili via pure-Rust WBI signing, prioritizes clean MVs and user-favorite MV uploaders, verifies exact `BV` IDs against search candidates to prevent hallucination, dispatches `!b <bvid>` and playback controls (`!pause`, `!play`, `!stop`, `!next`, `!clear`) to an external TS3 music bot, and optionally excludes the music bot's audio stream from voice cloning and channel history.
 - **Scheduled Reminders & `#` Chat Commands**: Persistent Redis/in-memory reminder queue (`ZSET` + `HASH`) with live channel announcements, plus `#`-prefixed TS3 chat commands that avoid conflicts with `!` music bots and TS3 built-in `/` commands, including non-persistent runtime nickname switching (`#nick`).
 - **Embedded Web Console (`:8095`)**: Lightweight Axum single-page control panel with optional Bearer token auth (`TS_WEB_TOKEN`), live status telemetry, runtime toggles, direct speak/ask, reminder queue, voice clone library, nickname & TS3 identity UID modal, and wake-word editor.
 
@@ -142,6 +143,9 @@ Send `#`-prefixed commands in the bot's TS3 channel or private chat. Only `#` is
 | `#delvoice <alias>` | `#deletevoice`, `#删除音色` | Delete a cloned voice locally and from DashScope | `#delvoice ali` |
 | `#nick <name\|reset>` | `#nickname`, `#rename`, `#改名`, `#昵称` | Temporarily change the bot's TS3 nickname (3-30 chars; resets to `TS_NICKNAME` on restart) | `#nick XiaoAi 2.0`<br>`#nick reset` |
 | `#vol [value\|+N\|-N\|up\|down\|mute\|reset]` | `#volume`, `#音量` | Show or adjust live playback volume (`0..=100`, default `50`; takes effect immediately per frame) | `#vol`<br>`#vol 80`<br>`#vol +10` |
+| `#song <query>` | `#点歌`, `#music` | Search Bilibili for clean MVs (boosting preferred uploaders) and send `!b <bvid>` to the music bot | `#song 周杰伦 晴天` |
+| `#mctrl <action>` | `#音响`, `#切歌`, `#暂停音乐`, `#继续播放`, `#停止音乐` | Send playback control commands (`pause` / `play` / `next` / `stop` / `clear`) to the music bot | `#mctrl pause`<br>`#切歌` |
+| `#biliup [list\|add\|del <up>]` | `#mvup` | Manage favorite MV Bilibili uploaders (nickname or UID) | `#biliup add 音乐私藏馆` |
 | `#stop` | `#闭嘴`, `#停止` | Abort active turn and stop audio playback immediately | `#stop` |
 | `#clear` | `#清空`, `#重置` | Clear conversation session context (`previous_response_id` & compacted summary) | `#clear` |
 | `#help` | `#帮助`, `#指令` | Display chat command reference | `#help` |
@@ -155,6 +159,7 @@ After waking the assistant by voice:
 - *"Say hello to everyone using Bob's voice."*
 - *"Perform a short comedy crosstalk skit using Alice and Bob's voices."*
 - *"What were we just talking about? What do you think?"*
+- *"Play Jay Chou's Qing Tian."* / *"Switch to another version."* / *"Pause the music."* / *"Skip to the next song."* / *"Add that uploader to favorites."*
 - *"Clear our conversation history."*
 
 ### Embedded Web Console & API
@@ -171,6 +176,7 @@ When `TS_WEB_ENABLED=true`, the embedded Axum UI is served on `TS_WEB_LISTEN` (b
 - `GET/POST /api/reminders`, `DELETE /api/reminders/{id}` — Reminder queue management
 - `GET/PUT /api/keywords` — Validate against `tokens.txt` and hot-reload `keywords.txt`
 - `GET /api/voices`, `POST /api/voices/clone`, `POST /api/voices/active`, `DELETE /api/voices/{alias}` — Manage cloned voices and buffered speakers
+- `GET /api/music`, `POST /api/music/search`, `POST /api/music/play`, `POST /api/music/control`, `POST/DELETE /api/music/ups`, `POST /api/music/settings` — Search Bilibili MVs, dispatch music bot commands, manage favorite uploaders, and set audio exclusion rules
 
 ---
 
@@ -186,6 +192,7 @@ Configuration loads with precedence **`Environment Variables > TOML file (--conf
 | **LLM & Context** | `DASHSCOPE_API_KEY`, `DASHSCOPE_CHAT_MODEL`, `TS_LLM_ENABLE_SEARCH`, `TS_CONTEXT_WINDOW_SECS`, `TS_CONTEXT_MAX_TURNS`, `TS_CONTEXT_MAX_TOKENS` | `qwen3.8-omni-flash`, `900`s idle window, `20` turns, `16000` tokens |
 | **TTS & Voice Clone** | `DASHSCOPE_TTS_MODEL`, `DASHSCOPE_TTS_VOICE`, `DASHSCOPE_TTS_SAMPLE_RATE`, `TS_VOICE_CLONE_ENABLED`, `TS_VOICE_CLONE_MODEL`, `DASHSCOPE_VOICE_ENROLLMENT_URL` | `cosyvoice-v2` (`longxiaochun_v2`, `48000` Hz), clone model `cosyvoice-v3-flash` |
 | **Channel Audio History** | `TS_CHANNEL_HISTORY_ENABLED`, `TS_CHANNEL_HISTORY_SECS` | `true`, `60`s rolling window (`10..=120`s, RAM-only) |
+| **Bilibili Music & Bot Control** | `TS_BILI_COOKIE`, `TS_BILI_PREFERRED_UPS`, `TS_MUSIC_BOT_PLAY_PREFIX`, `TS_MUSIC_BOT_PAUSE_CMD`, `TS_MUSIC_BOT_RESUME_CMD`, `TS_MUSIC_BOT_STOP_CMD`, `TS_MUSIC_BOT_NEXT_CMD`, `TS_MUSIC_BOT_CLEAR_CMD`, `TS_MUSIC_BOT_NICKNAME` | Guest WBI search by default; defaults `!b`, `!pause`, `!play`, `!stop`, `!next`, `!clear`; optional nickname filter |
 | **Storage (Redis)** | `TS_REMINDER_STORE`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto` (`redis` if `REDIS_HOST` set, else memory), DB `3`, prefix `ts_voice_agent` |
 | **Web Console** | `TS_WEB_ENABLED`, `TS_WEB_LISTEN`, `TS_WEB_PORT`, `TS_WEB_TOKEN` | `true`, `127.0.0.1:8095` (Docker exposes loopback `8095`), optional Bearer auth |
 | **Diagnostics** | `TS_ECHO_MODE`, `TS_LOG_TS_COMMANDS`, `ORT_NUM_THREADS`, `OMP_NUM_THREADS` | `false`, single-threaded ORT/OMP (`1`) |

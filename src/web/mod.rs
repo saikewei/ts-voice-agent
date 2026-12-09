@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::audio::history::ChannelHistorySnapshot;
 use crate::llm::ContextSnapshot;
+use crate::music::{MusicBotSettings, MusicControlAction, MusicSearchOptions};
 use crate::reminder::{beijing_now, parse_due_time_cst};
 use crate::state::{
     validate_ts_nickname, AppState, ChannelClientInfo, ConnectionSnapshot, ControlCommand,
@@ -68,6 +69,13 @@ pub fn build_router(app: AppState, token: Option<String>) -> Router {
         .route("/voices/clone", post(clone_voice))
         .route("/voices/active", post(set_active_voice))
         .route("/voices/{alias}", delete(delete_voice))
+        .route("/music", get(get_music_snapshot))
+        .route("/music/search", post(search_music))
+        .route("/music/play", post(play_music_bvid))
+        .route("/music/control", post(control_music_bot))
+        .route("/music/ups", post(add_preferred_up))
+        .route("/music/ups/{label}", delete(remove_preferred_up))
+        .route("/music/settings", post(update_music_settings))
         .route_layer(middleware::from_fn_with_state(
             web_state.clone(),
             require_bearer_token,
@@ -789,6 +797,158 @@ async fn delete_voice(
     }
 }
 
+async fn get_music_snapshot(State(state): State<WebState>) -> impl IntoResponse {
+    match state.app.music_manager.snapshot().await {
+        Ok(snap) => (StatusCode::OK, Json(snap)).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn search_music(
+    State(state): State<WebState>,
+    Json(req): Json<MusicSearchOptions>,
+) -> impl IntoResponse {
+    if req.query.trim().is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "搜索关键词不能为空");
+    }
+    match state.app.music_manager.search_music(req).await {
+        Ok(candidates) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "candidates": candidates,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct PlayMusicRequest {
+    bvid: String,
+}
+
+async fn play_music_bvid(
+    State(state): State<WebState>,
+    Json(req): Json<PlayMusicRequest>,
+) -> impl IntoResponse {
+    let bvid = req.bvid.trim();
+    if !crate::music::is_valid_bvid(bvid) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("无效的 B 站 BV 号：{bvid}"),
+        );
+    }
+    match state
+        .app
+        .music_manager
+        .play_bvid(bvid, "控制台", false)
+        .await
+    {
+        Ok(record) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "played": record,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct MusicControlRequest {
+    action: String,
+}
+
+async fn control_music_bot(
+    State(state): State<WebState>,
+    Json(req): Json<MusicControlRequest>,
+) -> impl IntoResponse {
+    let Some(action) = MusicControlAction::parse_action(&req.action) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("不支持的控制指令：{}", req.action),
+        );
+    };
+    match state.app.music_manager.control_playback(action).await {
+        Ok(sent) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "action": action.label_zh(),
+                "sent_command": sent,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddPreferredUpRequest {
+    label: String,
+}
+
+async fn add_preferred_up(
+    State(state): State<WebState>,
+    Json(req): Json<AddPreferredUpRequest>,
+) -> impl IntoResponse {
+    match state.app.music_manager.add_preferred_up(&req.label).await {
+        Ok(added) => (
+            if added {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            Json(serde_json::json!({
+                "ok": true,
+                "added": added,
+                "preferred_ups": state.app.music_manager.preferred_ups(),
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn remove_preferred_up(
+    State(state): State<WebState>,
+    AxumPath(label): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.app.music_manager.remove_preferred_up(&label).await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "preferred_ups": state.app.music_manager.preferred_ups(),
+            })),
+        )
+            .into_response(),
+        Ok(false) => api_error(StatusCode::NOT_FOUND, format!("未找到 UP 主「{label}」")),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn update_music_settings(
+    State(state): State<WebState>,
+    Json(req): Json<MusicBotSettings>,
+) -> impl IntoResponse {
+    match state.app.music_manager.update_settings(req).await {
+        Ok(settings) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "settings": settings,
+            })),
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
 fn validate_keywords_content(content: &str, tokens_path: &Path) -> Result<usize> {
     let vocab = if tokens_path.is_file() {
         let raw = fs::read_to_string(tokens_path)?;
@@ -904,11 +1064,12 @@ mod tests {
 
     use crate::audio::history::ChannelAudioHistory;
     use crate::config::Config;
+    use crate::music::{MemoryMusicStore, MusicManager};
     use crate::reminder::MemoryReminderStore;
     use crate::state::RuntimeSwitches;
     use crate::voice::{ClonedVoice, MemoryVoiceStore, RollingSpeechBank, VoiceManager};
 
-    fn test_app_state(kw_path: std::path::PathBuf) -> AppState {
+    async fn test_app_state(kw_path: std::path::PathBuf) -> AppState {
         let mut cfg = Config::for_tests();
         cfg.kws_keywords_path = kw_path;
         let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
@@ -923,6 +1084,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let music_manager = Arc::new(
+            MusicManager::new(&cfg, Arc::new(MemoryMusicStore::default()), ctrl_tx.clone())
+                .await
+                .unwrap(),
+        );
         AppState::new(
             &cfg,
             "test-uid".to_string(),
@@ -931,6 +1097,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             reminders,
             voice_manager,
+            music_manager,
             Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
             true,
             true,
@@ -946,7 +1113,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(kw_path.parent().unwrap());
 
-        let app_state = test_app_state(kw_path.clone());
+        let app_state = test_app_state(kw_path.clone()).await;
         let speech = vec![5_000_i16; 16_000];
         app_state
             .channel_history
@@ -1097,7 +1264,7 @@ mod tests {
             "ts_voice_web_voices_{}/keywords.txt",
             std::process::id()
         ));
-        let app_state = test_app_state(kw_path);
+        let app_state = test_app_state(kw_path).await;
         app_state
             .voice_manager
             .store
@@ -1161,6 +1328,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let music_manager = Arc::new(
+            MusicManager::new(&cfg, Arc::new(MemoryMusicStore::default()), ctrl_tx.clone())
+                .await
+                .unwrap(),
+        );
         let default_nick = cfg.nickname.clone();
         let app_state = AppState::new(
             &cfg,
@@ -1170,6 +1342,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             reminders,
             voice_manager,
+            music_manager,
             Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
             true,
             true,
@@ -1284,6 +1457,11 @@ mod tests {
             )
             .unwrap(),
         );
+        let music_manager = Arc::new(
+            MusicManager::new(&cfg, Arc::new(MemoryMusicStore::default()), ctrl_tx.clone())
+                .await
+                .unwrap(),
+        );
         let app_state = AppState::new(
             &cfg,
             "initial-uid".to_string(),
@@ -1292,6 +1470,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
             reminders,
             voice_manager,
+            music_manager,
             Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
             true,
             true,
@@ -1427,7 +1606,7 @@ mod tests {
             "ts_voice_web_vol_{}/keywords.txt",
             std::process::id()
         ));
-        let app_state = test_app_state(kw_path);
+        let app_state = test_app_state(kw_path).await;
         let router = build_router(app_state.clone(), None);
 
         // Out-of-range volume -> 400
@@ -1506,6 +1685,191 @@ mod tests {
             .unwrap();
         assert_eq!(reset_resp.status(), StatusCode::OK);
         assert_eq!(app_state.volume(), app_state.default_volume);
+    }
+
+    #[tokio::test]
+    async fn music_endpoints_manage_ups_settings_play_and_control() {
+        let mut cfg = Config::for_tests();
+        cfg.kws_keywords_path = std::env::temp_dir().join(format!(
+            "ts_voice_web_music_{}/keywords.txt",
+            std::process::id()
+        ));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(16);
+        let reminders = Arc::new(MemoryReminderStore::default());
+        let switches = Arc::new(RuntimeSwitches::from_config(&cfg));
+        let voice_manager = Arc::new(
+            VoiceManager::from_config(
+                &cfg,
+                Arc::new(MemoryVoiceStore::default()),
+                Arc::new(RollingSpeechBank::default()),
+                Arc::clone(&switches),
+            )
+            .unwrap(),
+        );
+        let music_manager = Arc::new(
+            MusicManager::new(&cfg, Arc::new(MemoryMusicStore::default()), ctrl_tx.clone())
+                .await
+                .unwrap(),
+        );
+        let app_state = AppState::new(
+            &cfg,
+            "test-uid".to_string(),
+            8,
+            switches,
+            Arc::new(AtomicUsize::new(0)),
+            reminders,
+            voice_manager,
+            music_manager,
+            Arc::new(ChannelAudioHistory::new(cfg.channel_history_secs)),
+            true,
+            true,
+            ctrl_tx,
+        );
+        let router = build_router(app_state, None);
+
+        let coord = tokio::spawn(async move {
+            let mut texts = Vec::new();
+            let mut refreshed = false;
+            while let Some(cmd) = ctrl_rx.recv().await {
+                match cmd {
+                    ControlCommand::SendChannelText { text, reply } => {
+                        texts.push(text);
+                        let _ = reply.send(Ok(()));
+                    }
+                    ControlCommand::RefreshIgnoredAudioClients => {
+                        refreshed = true;
+                    }
+                    _ => {}
+                }
+            }
+            (texts, refreshed)
+        });
+
+        // 1. Add and delete preferred UP
+        let add_up = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/ups")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"音乐私藏馆"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_up.status(), StatusCode::CREATED);
+
+        let del_up = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/music/ups/%E9%9F%B3%E4%B9%90%E7%A7%81%E8%97%8F%E9%A6%86")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_up.status(), StatusCode::OK);
+
+        // 2. Reject invalid BV and control action
+        let bad_bv = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/play")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"bvid":"bad_bv"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_bv.status(), StatusCode::BAD_REQUEST);
+
+        let bad_ctrl = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/control")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"bogus"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ctrl.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Valid play + pause control + settings update
+        let play_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/play")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"bvid":"BV1xx411c7mD"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(play_ok.status(), StatusCode::OK);
+
+        let ctrl_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/control")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"pause"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_ok.status(), StatusCode::OK);
+
+        let settings_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"play_prefix":"!b","pause_cmd":"!pause","resume_cmd":"!play","stop_cmd":"!stop","next_cmd":"!next","clear_cmd":"!clear","bot_nickname":"音响"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(settings_ok.status(), StatusCode::OK);
+
+        let snap_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/music")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_resp.status(), StatusCode::OK);
+        let snap_bytes = axum::body::to_bytes(snap_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let snap_json: serde_json::Value = serde_json::from_slice(&snap_bytes).unwrap();
+        assert_eq!(snap_json["settings"]["bot_nickname"], "音响");
+        assert_eq!(snap_json["recent_plays"][0]["bvid"], "BV1xx411c7mD");
+
+        let (texts, refreshed) = coord.await.unwrap();
+        assert_eq!(
+            texts,
+            vec!["!b BV1xx411c7mD".to_string(), "!pause".to_string()]
+        );
+        assert!(refreshed);
     }
 
     #[test]

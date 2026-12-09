@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod health;
 mod llm;
+mod music;
 mod reminder;
 mod smoke;
 mod state;

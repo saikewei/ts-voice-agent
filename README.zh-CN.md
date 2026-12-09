@@ -21,6 +21,7 @@
 - **流式神经 TTS（`cosyvoice-v2` / `cosyvoice-v3-flash`）**：按句通过 CosyVoice WebSocket 流式合成语音，不仅支持按单轮动态切换模型与音色，还支持在同一次回复中通过 `<voice:音色名>` / `<voice:default>` 自由切换多角色声音，实现双人对口相声与频道小剧场。
 - **频道多用户声音复刻（`cosyvoice-v3-flash`）**：在本地内存中为近期发言的最多 8 位成员滚动保留最后 15 秒有效人声（约 3.84 MB 上限）。频道内任何成员都可通过自然语音、`#clone` 指令或 Web 控制台一键复刻自己或他人的声音，复刻音色元数据持久化存储于 Redis（离线可回退内存）。
 - **频道近期讨论回溯（`read_recent_channel_audio`）**：在定长内存中维护最近 60 秒非私聊频道混音时间轴（约 1.92 MB），当成员询问“我们刚刚在聊什么”或让助手评价/接续刚才的讨论时，自动压缩长静音并连同发言人时间轴回传给大模型回听。
+- **B 站语音点歌与频道音响联动**：纯 Rust 实现 B 站 WBI 签名与免登录搜索，过滤杂音切片并优先推荐高质量 MV 与用户收藏 UP 主，严格校验 BV 号防幻觉后自动向频道音响发送 `!b <BV号>` 及播放控制指令（暂停、继续、停止、切歌、清空），并支持屏蔽音响机器人音频以防歌声污染声音复刻与讨论缓存。
 - **定时提醒与 `#` 前缀聊天指令**：基于 Redis（`ZSET` + `HASH`）或内存的定时提醒队列，到点自动频道文字 + 语音播报；提供仅以 `#` 触发的聊天指令（避开 `!` 音乐机器人和 TS3 内置 `/` 命令），包括重启不保留的实时热改名（`#nick`）。
 - **内嵌 Web 控制台（`:8095`）**：基于 Axum 的轻量单页控制台，支持可选 Bearer Token 鉴权（`TS_WEB_TOKEN`）、实时遥测面板、运行开关热切换、直接播报/模拟提问、提醒队列管理、音色复刻库、昵称与 TS3 身份 UID 弹窗及唤醒词热编辑。
 
@@ -142,6 +143,9 @@ cargo run --release -- --config config.toml
 | `#delvoice <音色名>` | `#deletevoice`, `#删除音色` | 删除已复刻的音色（同步清理 DashScope 云端与本地记录） | `#delvoice 老张` |
 | `#nick <新昵称\|reset>` | `#nickname`, `#rename`, `#改名`, `#昵称` | 运行时临时修改机器人 TS 昵称（3-30 字符，纯内存生效，重启恢复 `TS_NICKNAME`） | `#nick 小爱 2.0`<br>`#nick reset` |
 | `#vol [数值\|+N\|-N\|up\|down\|mute\|reset]` | `#volume`, `#音量` | 查看或实时调节播报音量（`0..=100`，默认 `50`，下一帧立即生效） | `#vol`<br>`#vol 80`<br>`#vol +10` |
+| `#song <歌名/歌手>` | `#点歌`, `#music` | 在 B 站搜索最佳 MV（优先收藏 UP 主）并自动向音响发送 `!b <BV号>` | `#song 周杰伦 晴天` |
+| `#mctrl <动作>` | `#音响`, `#切歌`, `#暂停音乐`, `#继续播放`, `#停止音乐` | 向频道音响发送控制指令（`pause` / `play` / `next` / `stop` / `clear`） | `#mctrl pause`<br>`#切歌` |
+| `#biliup [list\|add\|del <UP主>]` | `#mvup` | 管理优先推荐的 MV B 站 UP 主收藏列表（支持昵称或 UID） | `#biliup add 音乐私藏馆` |
 | `#stop` | `#闭嘴`, `#停止` | 立即打断当前思考并停止音频播报 | `#stop` |
 | `#clear` | `#清空`, `#重置` | 清空会话上下文（`previous_response_id` 与压缩摘要） | `#clear` |
 | `#help` | `#帮助`, `#指令` | 输出聊天指令帮助列表 | `#help` |
@@ -155,6 +159,7 @@ cargo run --release -- --config config.toml
 - “用老王的声音跟大家打个招呼”
 - “用老王和张三的声音演一段对口相声”
 - “我们刚刚在聊什么？你怎么看？”
+- “点一首周杰伦的晴天” / “换一个版本” / “把音乐暂停一下” / “切下一首歌” / “把刚才那个 UP 主加到收藏”
 - “清空之前的对话记录”
 
 ### 内嵌 Web 控制台与 API
@@ -171,6 +176,7 @@ cargo run --release -- --config config.toml
 - `GET/POST /api/reminders`、`DELETE /api/reminders/{id}` — 管理定时提醒队列
 - `GET/PUT /api/keywords` — 结合 `tokens.txt` 校验并热保存 `keywords.txt`
 - `GET /api/voices`、`POST /api/voices/clone`、`POST /api/voices/active`、`DELETE /api/voices/{alias}` — 查看语音缓存与音色库、发起复刻、切换或删除音色
+- `GET /api/music`、`POST /api/music/search`、`POST /api/music/play`、`POST /api/music/control`、`POST/DELETE /api/music/ups`、`POST /api/music/settings` — 搜歌点播、控制频道音响、管理收藏 MV UP 主及音响屏蔽规则
 
 ---
 
@@ -186,6 +192,7 @@ cargo run --release -- --config config.toml
 | **LLM 与记忆压缩** | `DASHSCOPE_API_KEY`, `DASHSCOPE_CHAT_MODEL`, `TS_LLM_ENABLE_SEARCH`, `TS_CONTEXT_WINDOW_SECS`, `TS_CONTEXT_MAX_TURNS`, `TS_CONTEXT_MAX_TOKENS` | `qwen3.8-omni-flash`、`900`s 空闲窗口、`20` 轮、`16000` tokens |
 | **TTS 与声音复刻** | `DASHSCOPE_TTS_MODEL`, `DASHSCOPE_TTS_VOICE`, `DASHSCOPE_TTS_SAMPLE_RATE`, `TS_VOICE_CLONE_ENABLED`, `TS_VOICE_CLONE_MODEL`, `DASHSCOPE_VOICE_ENROLLMENT_URL` | `cosyvoice-v2`（`longxiaochun_v2`，`48000` Hz）；复刻模型 `cosyvoice-v3-flash` |
 | **频道讨论回溯** | `TS_CHANNEL_HISTORY_ENABLED`, `TS_CHANNEL_HISTORY_SECS` | `true`、默认 `60` 秒滚动缓存（`10..=120` 秒，纯内存） |
+| **B 站搜歌与音响控制** | `TS_BILI_COOKIE`, `TS_BILI_PREFERRED_UPS`, `TS_MUSIC_BOT_PLAY_PREFIX`, `TS_MUSIC_BOT_PAUSE_CMD`, `TS_MUSIC_BOT_RESUME_CMD`, `TS_MUSIC_BOT_STOP_CMD`, `TS_MUSIC_BOT_NEXT_CMD`, `TS_MUSIC_BOT_CLEAR_CMD`, `TS_MUSIC_BOT_NICKNAME` | 默认免登录 WBI 搜歌；控制指令默认 `!b`、`!pause`、`!play`、`!stop`、`!next`、`!clear`；可选屏蔽音响昵称 |
 | **Redis / 持久化** | `TS_REMINDER_STORE`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto`（设置 `REDIS_HOST` 时启用 Redis，否则回退内存）、DB `3`、前缀 `ts_voice_agent` |
 | **Web 控制台** | `TS_WEB_ENABLED`, `TS_WEB_LISTEN`, `TS_WEB_PORT`, `TS_WEB_TOKEN` | `true`、`127.0.0.1:8095`（Docker 仅绑定回环 `8095`）、可选 Bearer 鉴权 |
 | **调试与线程控制** | `TS_ECHO_MODE`, `TS_LOG_TS_COMMANDS`, `ORT_NUM_THREADS`, `OMP_NUM_THREADS` | `false`，限制单线程 ORT/OMP（`1`） |

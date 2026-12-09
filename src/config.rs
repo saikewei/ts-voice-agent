@@ -62,6 +62,12 @@ const DEFAULT_VOICE_CLONE_MODEL: &str = "cosyvoice-v3-flash";
 const DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization";
 const DEFAULT_CHANNEL_HISTORY_ENABLED: bool = true;
+const DEFAULT_MUSIC_BOT_PLAY_PREFIX: &str = "!b";
+const DEFAULT_MUSIC_BOT_PAUSE_CMD: &str = "!pause";
+const DEFAULT_MUSIC_BOT_RESUME_CMD: &str = "!play";
+const DEFAULT_MUSIC_BOT_STOP_CMD: &str = "!stop";
+const DEFAULT_MUSIC_BOT_NEXT_CMD: &str = "!next";
+const DEFAULT_MUSIC_BOT_CLEAR_CMD: &str = "!clear";
 
 /// Runtime configuration loaded from optional TOML file and environment variables.
 #[derive(Clone)]
@@ -130,6 +136,15 @@ pub struct Config {
     pub dashscope_voice_enrollment_url: String,
     pub channel_history_enabled: bool,
     pub channel_history_secs: u64,
+    pub bili_cookie: Option<String>,
+    pub bili_preferred_ups: Vec<String>,
+    pub music_bot_play_prefix: String,
+    pub music_bot_pause_cmd: String,
+    pub music_bot_resume_cmd: String,
+    pub music_bot_stop_cmd: String,
+    pub music_bot_next_cmd: String,
+    pub music_bot_clear_cmd: String,
+    pub music_bot_nickname: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -214,6 +229,18 @@ impl fmt::Debug for Config {
             )
             .field("channel_history_enabled", &self.channel_history_enabled)
             .field("channel_history_secs", &self.channel_history_secs)
+            .field(
+                "bili_cookie",
+                &self.bili_cookie.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("bili_preferred_ups", &self.bili_preferred_ups)
+            .field("music_bot_play_prefix", &self.music_bot_play_prefix)
+            .field("music_bot_pause_cmd", &self.music_bot_pause_cmd)
+            .field("music_bot_resume_cmd", &self.music_bot_resume_cmd)
+            .field("music_bot_stop_cmd", &self.music_bot_stop_cmd)
+            .field("music_bot_next_cmd", &self.music_bot_next_cmd)
+            .field("music_bot_clear_cmd", &self.music_bot_clear_cmd)
+            .field("music_bot_nickname", &self.music_bot_nickname)
             .finish()
     }
 }
@@ -285,6 +312,15 @@ struct FileConfig {
     dashscope_voice_enrollment_url: Option<String>,
     channel_history_enabled: Option<bool>,
     channel_history_secs: Option<u64>,
+    bili_cookie: Option<String>,
+    bili_preferred_ups: Option<Vec<String>>,
+    music_bot_play_prefix: Option<String>,
+    music_bot_pause_cmd: Option<String>,
+    music_bot_resume_cmd: Option<String>,
+    music_bot_stop_cmd: Option<String>,
+    music_bot_next_cmd: Option<String>,
+    music_bot_clear_cmd: Option<String>,
+    music_bot_nickname: Option<String>,
 }
 
 trait EnvLookup {
@@ -524,6 +560,36 @@ impl Config {
             channel_history_secs: parse_env(env, "TS_CHANNEL_HISTORY_SECS")?
                 .or(file.channel_history_secs)
                 .unwrap_or(DEFAULT_CHANNEL_HISTORY_SECS),
+            bili_cookie: non_empty_env(env, "TS_BILI_COOKIE").or(file.bili_cookie),
+            bili_preferred_ups: parse_csv_env(env, "TS_BILI_PREFERRED_UPS")
+                .or(file.bili_preferred_ups)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            music_bot_play_prefix: non_empty_env(env, "TS_MUSIC_BOT_PLAY_PREFIX")
+                .or(file.music_bot_play_prefix)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_PLAY_PREFIX.to_string()),
+            music_bot_pause_cmd: non_empty_env(env, "TS_MUSIC_BOT_PAUSE_CMD")
+                .or(file.music_bot_pause_cmd)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_PAUSE_CMD.to_string()),
+            music_bot_resume_cmd: non_empty_env(env, "TS_MUSIC_BOT_RESUME_CMD")
+                .or(file.music_bot_resume_cmd)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_RESUME_CMD.to_string()),
+            music_bot_stop_cmd: non_empty_env(env, "TS_MUSIC_BOT_STOP_CMD")
+                .or(file.music_bot_stop_cmd)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_STOP_CMD.to_string()),
+            music_bot_next_cmd: non_empty_env(env, "TS_MUSIC_BOT_NEXT_CMD")
+                .or(file.music_bot_next_cmd)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_NEXT_CMD.to_string()),
+            music_bot_clear_cmd: non_empty_env(env, "TS_MUSIC_BOT_CLEAR_CMD")
+                .or(file.music_bot_clear_cmd)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_CLEAR_CMD.to_string()),
+            music_bot_nickname: non_empty_env(env, "TS_MUSIC_BOT_NICKNAME")
+                .or(file.music_bot_nickname)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         };
 
         cfg.validate()?;
@@ -623,6 +689,18 @@ impl Config {
                 self.channel_history_secs
             );
         }
+        for (name, val) in [
+            ("TS_MUSIC_BOT_PLAY_PREFIX", &self.music_bot_play_prefix),
+            ("TS_MUSIC_BOT_PAUSE_CMD", &self.music_bot_pause_cmd),
+            ("TS_MUSIC_BOT_RESUME_CMD", &self.music_bot_resume_cmd),
+            ("TS_MUSIC_BOT_STOP_CMD", &self.music_bot_stop_cmd),
+            ("TS_MUSIC_BOT_NEXT_CMD", &self.music_bot_next_cmd),
+            ("TS_MUSIC_BOT_CLEAR_CMD", &self.music_bot_clear_cmd),
+        ] {
+            if val.trim().is_empty() || val.chars().any(char::is_control) {
+                bail!("{name} must be non-empty and contain no control characters");
+            }
+        }
         Ok(())
     }
 
@@ -697,6 +775,16 @@ where
     }
 }
 
+fn parse_csv_env(env: &impl EnvLookup, key: &str) -> Option<Vec<String>> {
+    non_empty_env(env, key).map(|raw| {
+        raw.split([',', '，', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    })
+}
+
 fn parse_bool_env(env: &impl EnvLookup, key: &str) -> Result<Option<bool>> {
     match non_empty_env(env, key) {
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
@@ -737,6 +825,11 @@ mod tests {
         env.insert("DASHSCOPE_API_KEY".to_string(), "sk-secret-key".to_string());
         env.insert("REDIS_PASSWORD".to_string(), "redis-secret-pw".to_string());
         env.insert("TS_WEB_TOKEN".to_string(), "web-secret-tok".to_string());
+        env.insert("TS_BILI_COOKIE".to_string(), "bili-secret-sess".to_string());
+        env.insert(
+            "TS_BILI_PREFERRED_UPS".to_string(),
+            "UP主甲, 123456 , UP主乙".to_string(),
+        );
         env.insert("TS_ECHO_MODE".to_string(), "true".to_string());
         env.insert("TS_WAKE_KWS_ENABLED".to_string(), "false".to_string());
 
@@ -748,6 +841,20 @@ mod tests {
         assert!(!cfg.wake_kws_enabled);
         assert!(cfg.wake_whisper_enabled);
         assert_eq!(cfg.vad_min_silence_ms, 1400);
+        assert_eq!(
+            cfg.bili_preferred_ups,
+            vec![
+                "UP主甲".to_string(),
+                "123456".to_string(),
+                "UP主乙".to_string()
+            ]
+        );
+        assert_eq!(cfg.music_bot_play_prefix, "!b");
+        assert_eq!(cfg.music_bot_pause_cmd, "!pause");
+        assert_eq!(cfg.music_bot_resume_cmd, "!play");
+        assert_eq!(cfg.music_bot_stop_cmd, "!stop");
+        assert_eq!(cfg.music_bot_next_cmd, "!next");
+        assert_eq!(cfg.music_bot_clear_cmd, "!clear");
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("file-secret-password"));
@@ -755,6 +862,7 @@ mod tests {
         assert!(!dbg.contains("sk-secret-key"));
         assert!(!dbg.contains("redis-secret-pw"));
         assert!(!dbg.contains("web-secret-tok"));
+        assert!(!dbg.contains("bili-secret-sess"));
         assert!(dbg.contains("[REDACTED]"));
     }
 

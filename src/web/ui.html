@@ -843,6 +843,47 @@
       line-height: 1.55;
       tab-size: 2;
     }
+    .music-ups-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .up-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.12);
+      color: #bae6fd;
+      font-size: 12px;
+      font-weight: 550;
+    }
+    .up-chip button {
+      border: none;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 13px;
+      line-height: 1;
+      opacity: 0.75;
+    }
+    .up-chip button:hover {
+      opacity: 1;
+      color: #fecdd3;
+    }
+    .music-settings-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 720px) {
+      .music-settings-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
     .kw-footer {
       display: flex;
       align-items: center;
@@ -1119,6 +1160,7 @@
                   <button type="button" class="quick-pill" data-prompt="今天北京天气怎么样？">查天气</button>
                   <button type="button" class="quick-pill" data-prompt="5分钟后提醒我喝水">5分后提醒喝水</button>
                   <button type="button" class="quick-pill" data-prompt="我们刚刚在聊什么？你怎么看？">回顾刚才讨论</button>
+                  <button type="button" class="quick-pill" data-prompt="点一首周杰伦的晴天">点歌示例</button>
                   <button type="button" class="quick-pill" data-prompt="用当前可用音色表演一段简短搞笑的双人对口相声">双人相声小剧场</button>
                 </div>
               </div>
@@ -1198,6 +1240,89 @@
               <div class="summary-callout-title">已压缩历史摘要</div>
               <div id="ctx-summary-text"></div>
             </div>
+          </div>
+        </section>
+
+        <!-- Bilibili Music & Music Bot Card -->
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 18V5l12-2v13" />
+                <circle cx="6" cy="18" r="3" />
+                <circle cx="18" cy="16" r="3" />
+              </svg>
+              B 站语音点歌与音响控制
+            </h2>
+            <div class="field-row">
+              <button type="button" class="btn btn-sm" data-mctrl="resume">继续</button>
+              <button type="button" class="btn btn-sm" data-mctrl="pause">暂停</button>
+              <button type="button" class="btn btn-sm" data-mctrl="next">下一首</button>
+              <button type="button" class="btn btn-sm btn-danger" data-mctrl="stop">停止</button>
+              <button type="button" class="btn btn-sm" data-mctrl="clear">清空</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <form id="form-music-search" class="field-row">
+              <input id="music-search-query" class="input-inline" type="text" placeholder="搜歌点播（歌名 / 歌手，优先干净 MV 与收藏 UP 主）" />
+              <label class="checkbox-label" style="white-space: nowrap;">
+                <input id="music-prefer-mv" type="checkbox" checked />
+                MV 优先
+              </label>
+              <button id="btn-music-search" type="submit" class="btn btn-primary btn-sm">搜索 B 站</button>
+            </form>
+            <div id="music-search-results" class="rem-list hidden"></div>
+
+            <div style="display: flex; flex-direction: column; gap: 7px;">
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+                <span style="font-size: 12px; font-weight: 600; color: var(--text-muted);">优先推荐 MV UP 主（昵称或 UID）</span>
+                <form id="form-music-up" class="field-row" style="gap: 6px;">
+                  <input id="music-up-input" class="input-inline" type="text" placeholder="输入 UP 主昵称或 UID" style="max-width: 175px;" />
+                  <button id="btn-music-up-add" type="submit" class="btn btn-sm">添加</button>
+                </form>
+              </div>
+              <div id="music-ups-list" class="music-ups-wrap">
+                <span style="font-size: 12px; color: var(--text-dim);">暂无收藏的 MV UP 主（可用 #biliup add 添加）</span>
+              </div>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 2px;">
+              <span style="font-size: 12px; font-weight: 600; color: var(--text-muted);">最近点歌记录</span>
+              <span style="font-size: 11.5px; color: var(--text-dim);">指令：<span class="mono">#song</span> / <span class="mono">#切歌</span> / <span class="mono">#暂停音乐</span></span>
+            </div>
+            <div id="music-recent-list" class="rem-list">
+              <div class="empty-state">暂无点歌记录</div>
+            </div>
+
+            <details style="margin-top: 2px;">
+              <summary style="cursor: pointer; font-size: 12px; color: var(--text-muted); user-select: none;">音响聊天命令与音频屏蔽设置</summary>
+              <form id="form-music-settings" style="display: flex; flex-direction: column; gap: 8px; margin-top: 10px;">
+                <div class="music-settings-grid">
+                  <label style="font-size: 11.5px; color: var(--text-dim);">点歌前缀
+                    <input id="mset-play-prefix" class="mono" type="text" placeholder="!b" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">暂停命令
+                    <input id="mset-pause-cmd" class="mono" type="text" placeholder="!pause" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">播放/继续
+                    <input id="mset-resume-cmd" class="mono" type="text" placeholder="!play" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">停止命令
+                    <input id="mset-stop-cmd" class="mono" type="text" placeholder="!stop" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">下一首
+                    <input id="mset-next-cmd" class="mono" type="text" placeholder="!next" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">清空队列
+                    <input id="mset-clear-cmd" class="mono" type="text" placeholder="!clear" />
+                  </label>
+                </div>
+                <div class="field-row" style="justify-content: space-between;">
+                  <input id="mset-bot-nick" class="input-inline" type="text" placeholder="屏蔽音响机器人昵称子串（逗号分隔，防歌声进录音/克隆库）" />
+                  <button id="btn-music-settings-save" type="submit" class="btn btn-sm btn-primary">保存设置</button>
+                </div>
+              </form>
+            </details>
           </div>
         </section>
       </div>
@@ -1483,6 +1608,7 @@
         lastTurnsJson: "",
         lastRemindersJson: "",
         lastVoicesJson: "",
+        lastMusicJson: "",
         lastMembersJson: "",
         keywordsLoaded: false,
         pollTimer: null
@@ -2036,19 +2162,216 @@
 
       async function refreshAll() {
         try {
-          const [statusData, remData, voicesData] = await Promise.all([
+          const [statusData, remData, voicesData, musicData] = await Promise.all([
             apiFetch("/api/status"),
             apiFetch("/api/reminders"),
-            apiFetch("/api/voices")
+            apiFetch("/api/voices"),
+            apiFetch("/api/music")
           ]);
           renderStatus(statusData);
           renderReminders(remData);
           renderVoices(voicesData);
+          renderMusic(musicData);
           if (!state.keywordsLoaded) {
             loadKeywords(false);
           }
         } catch {
           // Handled via auth banner / offline pill on status failure
+        }
+      }
+
+      function renderMusic(data) {
+        if (!data) return;
+        const json = JSON.stringify(data);
+        if (json === state.lastMusicJson) return;
+        state.lastMusicJson = json;
+
+        if (data.settings) {
+          const activeEl = document.activeElement;
+          const editingMusicSettings = activeEl && activeEl.id && activeEl.id.startsWith("mset-");
+          if (!editingMusicSettings) {
+            $("mset-play-prefix").value = data.settings.play_prefix || "!b";
+            $("mset-pause-cmd").value = data.settings.pause_cmd || "!pause";
+            $("mset-resume-cmd").value = data.settings.resume_cmd || "!play";
+            $("mset-stop-cmd").value = data.settings.stop_cmd || "!stop";
+            $("mset-next-cmd").value = data.settings.next_cmd || "!next";
+            $("mset-clear-cmd").value = data.settings.clear_cmd || "!clear";
+            $("mset-bot-nick").value = data.settings.bot_nickname || "";
+          }
+        }
+
+        const upsWrap = $("music-ups-list");
+        upsWrap.textContent = "";
+        const ups = Array.isArray(data.preferred_ups) ? data.preferred_ups : [];
+        if (ups.length === 0) {
+          const hint = document.createElement("span");
+          hint.style.cssText = "font-size: 12px; color: var(--text-dim);";
+          hint.textContent = "暂无收藏的 MV UP 主（可用 #biliup add 添加）";
+          upsWrap.appendChild(hint);
+        } else {
+          for (const up of ups) {
+            const chip = document.createElement("span");
+            chip.className = "up-chip";
+            const labelSpan = document.createElement("span");
+            labelSpan.textContent = up.label;
+            const rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.title = "移除";
+            rmBtn.textContent = "×";
+            rmBtn.addEventListener("click", () => removePreferredUp(up.label));
+            chip.appendChild(labelSpan);
+            chip.appendChild(rmBtn);
+            upsWrap.appendChild(chip);
+          }
+        }
+
+        const recentList = $("music-recent-list");
+        recentList.textContent = "";
+        const plays = Array.isArray(data.recent_plays) ? data.recent_plays : [];
+        if (plays.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "暂无点歌记录";
+          recentList.appendChild(empty);
+          return;
+        }
+        for (const p of plays) {
+          const row = document.createElement("div");
+          row.className = "rem-item";
+          const main = document.createElement("div");
+          main.className = "rem-main";
+          const title = document.createElement("div");
+          title.className = "rem-content";
+          title.textContent = p.title || p.bvid;
+          const meta = document.createElement("div");
+          meta.className = "rem-meta mono";
+          meta.textContent =
+            (p.author || "—") +
+            " · " + (p.duration || "—") +
+            " · " + p.bvid +
+            " · 点歌人：" + (p.requested_by || "—");
+          main.appendChild(title);
+          main.appendChild(meta);
+
+          const actions = document.createElement("div");
+          actions.className = "field-row";
+          if (p.author && p.author !== "-") {
+            const favBtn = document.createElement("button");
+            favBtn.type = "button";
+            favBtn.className = "btn btn-sm";
+            favBtn.textContent = "收藏UP";
+            favBtn.addEventListener("click", () => addPreferredUpByLabel(p.author));
+            actions.appendChild(favBtn);
+          }
+          const replayBtn = document.createElement("button");
+          replayBtn.type = "button";
+          replayBtn.className = "btn btn-sm btn-primary";
+          replayBtn.textContent = "再点";
+          replayBtn.addEventListener("click", () => playBvidFromUi(p.bvid, replayBtn));
+          actions.appendChild(replayBtn);
+
+          row.appendChild(main);
+          row.appendChild(actions);
+          recentList.appendChild(row);
+        }
+      }
+
+      function renderMusicSearchResults(candidates) {
+        const box = $("music-search-results");
+        box.textContent = "";
+        if (!Array.isArray(candidates) || candidates.length === 0) {
+          box.classList.add("hidden");
+          return;
+        }
+        box.classList.remove("hidden");
+        for (const c of candidates) {
+          const row = document.createElement("div");
+          row.className = "rem-item";
+          const main = document.createElement("div");
+          main.className = "rem-main";
+          const title = document.createElement("div");
+          title.className = "rem-content";
+          title.style.cssText = "display: flex; align-items: center; gap: 6px; flex-wrap: wrap;";
+          title.textContent = c.title;
+          if (c.preferred_up) {
+            const chip = document.createElement("span");
+            chip.className = "chip green";
+            chip.textContent = "收藏UP";
+            title.appendChild(chip);
+          }
+          const meta = document.createElement("div");
+          meta.className = "rem-meta mono";
+          meta.textContent =
+            c.author +
+            " · " + (c.duration || "—") +
+            " · " + (c.typename || "视频") +
+            " · " + c.bvid;
+          main.appendChild(title);
+          main.appendChild(meta);
+
+          const actions = document.createElement("div");
+          actions.className = "field-row";
+          if (c.author) {
+            const favBtn = document.createElement("button");
+            favBtn.type = "button";
+            favBtn.className = "btn btn-sm";
+            favBtn.textContent = "收藏UP";
+            favBtn.addEventListener("click", () => addPreferredUpByLabel(c.author));
+            actions.appendChild(favBtn);
+          }
+          const playBtn = document.createElement("button");
+          playBtn.type = "button";
+          playBtn.className = "btn btn-sm btn-primary";
+          playBtn.textContent = "点播";
+          playBtn.addEventListener("click", () => playBvidFromUi(c.bvid, playBtn));
+          actions.appendChild(playBtn);
+
+          row.appendChild(main);
+          row.appendChild(actions);
+          box.appendChild(row);
+        }
+      }
+
+      async function playBvidFromUi(bvid, btn) {
+        if (btn) btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/music/play", {
+            method: "POST",
+            body: JSON.stringify({ bvid })
+          });
+          const title = (res && res.played && res.played.title) || bvid;
+          toast("已发送点歌指令：" + title);
+          state.lastMusicJson = "";
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      async function addPreferredUpByLabel(label) {
+        try {
+          const res = await apiFetch("/api/music/ups", {
+            method: "POST",
+            body: JSON.stringify({ label })
+          });
+          toast(res.added ? "已收藏 MV UP 主：" + label : "已在收藏列表中：" + label);
+          state.lastMusicJson = "";
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      }
+
+      async function removePreferredUp(label) {
+        try {
+          await apiFetch("/api/music/ups/" + encodeURIComponent(label), { method: "DELETE" });
+          toast("已移除 UP 主：" + label);
+          state.lastMusicJson = "";
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
         }
       }
 
@@ -2507,6 +2830,93 @@
           toast("会话上下文已清空");
         } catch (err) {
           toast(err.message, "err");
+        }
+      });
+
+      document.querySelectorAll("[data-mctrl]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const action = btn.dataset.mctrl;
+          btn.disabled = true;
+          try {
+            const res = await apiFetch("/api/music/control", {
+              method: "POST",
+              body: JSON.stringify({ action })
+            });
+            toast("已发送音响指令：" + (res.sent_command || res.action || action));
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+
+      $("form-music-search").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const query = $("music-search-query").value.trim();
+        if (!query) {
+          toast("请输入歌名或歌手关键词", "err");
+          return;
+        }
+        const btn = $("btn-music-search");
+        btn.disabled = true;
+        try {
+          const res = await apiFetch("/api/music/search", {
+            method: "POST",
+            body: JSON.stringify({
+              query,
+              prefer_mv: $("music-prefer-mv").checked
+            })
+          });
+          const cands = Array.isArray(res.candidates) ? res.candidates : [];
+          renderMusicSearchResults(cands);
+          if (cands.length === 0) {
+            toast("未搜索到匹配的 B 站视频", "err");
+          } else {
+            toast("找到 " + cands.length + " 条候选视频");
+          }
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("form-music-up").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const label = $("music-up-input").value.trim();
+        if (!label) {
+          toast("请输入 UP 主昵称或 UID", "err");
+          return;
+        }
+        $("music-up-input").value = "";
+        await addPreferredUpByLabel(label);
+      });
+
+      $("form-music-settings").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = $("btn-music-settings-save");
+        btn.disabled = true;
+        try {
+          await apiFetch("/api/music/settings", {
+            method: "POST",
+            body: JSON.stringify({
+              play_prefix: $("mset-play-prefix").value.trim(),
+              pause_cmd: $("mset-pause-cmd").value.trim(),
+              resume_cmd: $("mset-resume-cmd").value.trim(),
+              stop_cmd: $("mset-stop-cmd").value.trim(),
+              next_cmd: $("mset-next-cmd").value.trim(),
+              clear_cmd: $("mset-clear-cmd").value.trim(),
+              bot_nickname: $("mset-bot-nick").value.trim() || null
+            })
+          });
+          toast("音响控制与屏蔽设置已保存");
+          state.lastMusicJson = "";
+          await refreshAll();
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          btn.disabled = false;
         }
       });
 

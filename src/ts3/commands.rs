@@ -30,6 +30,16 @@ pub enum ChatCommand {
     Theater {
         prompt: Option<String>,
     },
+    PlaySong {
+        query: Option<String>,
+    },
+    MusicControl {
+        action: Option<String>,
+    },
+    BiliUp {
+        subcommand: Option<String>,
+        target: Option<String>,
+    },
     StopPlayback,
     ClearContext,
     Help,
@@ -156,6 +166,46 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
             };
             Some(ChatCommand::Theater { prompt })
         }
+        "song" | "music" | "点歌" => {
+            let clean = tail.trim();
+            let query = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+            Some(ChatCommand::PlaySong { query })
+        }
+        "mctrl" | "音响" => {
+            let clean = tail.trim();
+            let action = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+            Some(ChatCommand::MusicControl { action })
+        }
+        "切歌" | "下一首" => Some(ChatCommand::MusicControl {
+            action: Some("next".to_string()),
+        }),
+        "暂停音乐" => Some(ChatCommand::MusicControl {
+            action: Some("pause".to_string()),
+        }),
+        "继续播放" => Some(ChatCommand::MusicControl {
+            action: Some("resume".to_string()),
+        }),
+        "停止音乐" => Some(ChatCommand::MusicControl {
+            action: Some("stop".to_string()),
+        }),
+        "biliup" | "mvup" => {
+            let args = split_args(tail);
+            let subcommand = args.first().cloned();
+            let target = if args.len() > 1 {
+                Some(args[1..].join(" "))
+            } else {
+                None
+            };
+            Some(ChatCommand::BiliUp { subcommand, target })
+        }
         "stop" | "闭嘴" | "停止" => Some(ChatCommand::StopPlayback),
         "clear" | "清空" | "重置" => Some(ChatCommand::ClearContext),
         "help" | "帮助" | "指令" => Some(ChatCommand::Help),
@@ -181,6 +231,9 @@ pub fn help_text() -> &'static str {
      • #delvoice <音色名>  — 删除已复刻的音色\n\
      • #nick <新昵称|reset>  — 临时修改机器人 TS 昵称（3~30 字符，重启恢复默认）\n\
      • #vol [0~100|+10|-10|mute|reset]  — 查看或实时调整机器人播报音量（默认 50，实时生效）\n\
+     • #song <歌名/歌手>  — 在 B 站搜索最佳 MV 并触发频道音响 (!b) 点歌\n\
+     • #mctrl <pause|play|next|stop|clear>  — 控制频道音响（也可用 #暂停音乐 / #继续播放 / #切歌 / #停止音乐）\n\
+     • #biliup [list|add <UP主>|del <UP主>]  — 管理优先推荐的 MV UP 主列表\n\
      • #stop  — 立即打断当前说话\n\
      • #clear — 清空对话上下文"
 }
@@ -441,5 +494,35 @@ mod tests {
         assert_eq!(parse_volume_arg("reset", 10, 50), Ok(50));
         assert!(parse_volume_arg("150", 50, 50).is_err());
         assert!(parse_volume_arg("abc", 50, 50).is_err());
+
+        assert_eq!(
+            parse_chat_command("#song 周杰伦 晴天"),
+            Some(ChatCommand::PlaySong {
+                query: Some("周杰伦 晴天".to_string())
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#点歌"),
+            Some(ChatCommand::PlaySong { query: None })
+        );
+        assert_eq!(
+            parse_chat_command("#mctrl pause"),
+            Some(ChatCommand::MusicControl {
+                action: Some("pause".to_string())
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#切歌"),
+            Some(ChatCommand::MusicControl {
+                action: Some("next".to_string())
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#biliup add 音乐私藏馆"),
+            Some(ChatCommand::BiliUp {
+                subcommand: Some("add".to_string()),
+                target: Some("音乐私藏馆".to_string())
+            })
+        );
     }
 }

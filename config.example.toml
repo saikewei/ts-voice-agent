@@ -52,6 +52,15 @@ dashscope_voice_enrollment_url = "https://dashscope.aliyuncs.com/api/v1/services
 channel_history_enabled = true
 channel_history_secs = 60
 
+bili_preferred_ups = []
+music_bot_play_prefix = "!b"
+music_bot_pause_cmd = "!pause"
+music_bot_resume_cmd = "!play"
+music_bot_stop_cmd = "!stop"
+music_bot_next_cmd = "!next"
+music_bot_clear_cmd = "!clear"
+# music_bot_nickname = "音响"
+
 reminder_store = "auto"
 redis_port = 6379
 redis_db = 3

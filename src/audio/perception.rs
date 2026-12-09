@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
 use std::thread::JoinHandle;
@@ -44,6 +44,7 @@ pub enum PerceptionInput {
         payload: Vec<u8>,
         received_at: Instant,
     },
+    SetIgnoredAudioClients(HashSet<u16>),
     ResetAll,
     Shutdown,
 }
@@ -134,6 +135,12 @@ impl PerceptionHandle {
         }
     }
 
+    pub fn set_ignored_audio_clients(&self, ids: HashSet<u16>) {
+        let _ = self
+            .tx
+            .try_send(PerceptionInput::SetIgnoredAudioClients(ids));
+    }
+
     pub fn reset_all(&self) {
         let _ = self.tx.try_send(PerceptionInput::ResetAll);
     }
@@ -197,6 +204,7 @@ struct WorkerState {
     rolling_bank: Arc<RollingSpeechBank>,
     channel_history: Arc<ChannelAudioHistory>,
     slots: HashMap<ClientId, SpeakerSlot>,
+    ignored_audio_clients: HashSet<u16>,
     recording: Option<RecordingSession>,
     last_reload_check: Instant,
     pcm_f32_scratch: Vec<f32>,
@@ -227,6 +235,7 @@ fn run_worker(
         rolling_bank,
         channel_history,
         slots: HashMap::new(),
+        ignored_audio_clients: HashSet::new(),
         recording: None,
         last_reload_check: Instant::now(),
         pcm_f32_scratch: Vec::with_capacity(1920),
@@ -243,8 +252,18 @@ fn run_worker(
 
         match in_rx.recv_timeout(timeout) {
             Ok(PerceptionInput::Shutdown) => break,
+            Ok(PerceptionInput::SetIgnoredAudioClients(ids)) => {
+                for id in &ids {
+                    state.slots.remove(&ClientId(*id));
+                }
+                state
+                    .active_decoders
+                    .store(state.slots.len(), Ordering::Relaxed);
+                state.ignored_audio_clients = ids;
+            }
             Ok(PerceptionInput::ResetAll) => {
                 state.slots.clear();
+                state.ignored_audio_clients.clear();
                 state.active_decoders.store(0, Ordering::Relaxed);
                 state.recording = None;
                 state.vad.reset();
@@ -289,6 +308,9 @@ impl WorkerState {
         now: Instant,
         out_tx: &tokio_mpsc::UnboundedSender<PerceptionEvent>,
     ) {
+        if !is_whisper && self.ignored_audio_clients.contains(&client_id.0) {
+            return;
+        }
         if codec != CodecType::OpusVoice && codec != CodecType::OpusMusic {
             return;
         }
