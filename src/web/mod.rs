@@ -1745,7 +1745,25 @@ mod tests {
             (texts, refreshed)
         });
 
-        // 1. Add and delete preferred UP
+        // 1. Verify default seeded preferred UPs, then add and delete a custom UP
+        let initial_snap = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/music")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_snap.status(), StatusCode::OK);
+        let initial_bytes = axum::body::to_bytes(initial_snap.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let initial_json: serde_json::Value = serde_json::from_slice(&initial_bytes).unwrap();
+        assert_eq!(initial_json["preferred_ups"][0]["label"], "音乐私藏馆");
+        assert_eq!(initial_json["preferred_ups"][1]["label"], "JLRS");
+
         let add_up = router
             .clone()
             .oneshot(
@@ -1753,7 +1771,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/music/ups")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"label":"音乐私藏馆"}"#))
+                    .body(Body::from(r#"{"label":"MVTester"}"#))
                     .unwrap(),
             )
             .await
@@ -1765,7 +1783,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
-                    .uri("/api/music/ups/%E9%9F%B3%E4%B9%90%E7%A7%81%E8%97%8F%E9%A6%86")
+                    .uri("/api/music/ups/MVTester")
                     .body(Body::empty())
                     .unwrap(),
             )

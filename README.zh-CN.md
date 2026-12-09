@@ -192,7 +192,7 @@ cargo run --release -- --config config.toml
 | **LLM 与记忆压缩** | `DASHSCOPE_API_KEY`, `DASHSCOPE_CHAT_MODEL`, `TS_LLM_ENABLE_SEARCH`, `TS_CONTEXT_WINDOW_SECS`, `TS_CONTEXT_MAX_TURNS`, `TS_CONTEXT_MAX_TOKENS` | `qwen3.8-omni-flash`、`900`s 空闲窗口、`20` 轮、`16000` tokens |
 | **TTS 与声音复刻** | `DASHSCOPE_TTS_MODEL`, `DASHSCOPE_TTS_VOICE`, `DASHSCOPE_TTS_SAMPLE_RATE`, `TS_VOICE_CLONE_ENABLED`, `TS_VOICE_CLONE_MODEL`, `DASHSCOPE_VOICE_ENROLLMENT_URL` | `cosyvoice-v2`（`longxiaochun_v2`，`48000` Hz）；复刻模型 `cosyvoice-v3-flash` |
 | **频道讨论回溯** | `TS_CHANNEL_HISTORY_ENABLED`, `TS_CHANNEL_HISTORY_SECS` | `true`、默认 `60` 秒滚动缓存（`10..=120` 秒，纯内存） |
-| **B 站搜歌与音响控制** | `TS_BILI_COOKIE`, `TS_BILI_PREFERRED_UPS`, `TS_MUSIC_BOT_PLAY_PREFIX`, `TS_MUSIC_BOT_PAUSE_CMD`, `TS_MUSIC_BOT_RESUME_CMD`, `TS_MUSIC_BOT_STOP_CMD`, `TS_MUSIC_BOT_NEXT_CMD`, `TS_MUSIC_BOT_CLEAR_CMD`, `TS_MUSIC_BOT_NICKNAME` | 默认免登录 WBI 搜歌；控制指令默认 `!b`、`!pause`、`!play`、`!stop`、`!next`、`!clear`；可选屏蔽音响昵称 |
+| **B 站搜歌与音响控制** | `TS_BILI_COOKIE`, `TS_BILI_PREFERRED_UPS`, `TS_MUSIC_BOT_PLAY_PREFIX`, `TS_MUSIC_BOT_PAUSE_CMD`, `TS_MUSIC_BOT_RESUME_CMD`, `TS_MUSIC_BOT_STOP_CMD`, `TS_MUSIC_BOT_NEXT_CMD`, `TS_MUSIC_BOT_CLEAR_CMD`, `TS_MUSIC_BOT_NICKNAME` | 默认免登录 WBI 搜歌；默认收藏 UP 主 `音乐私藏馆,JLRS`；指令 `!b`、`!pause`、`!play`、`!stop`、`!next`、`!clear` |
 | **Redis / 持久化** | `TS_REMINDER_STORE`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto`（设置 `REDIS_HOST` 时启用 Redis，否则回退内存）、DB `3`、前缀 `ts_voice_agent` |
 | **Web 控制台** | `TS_WEB_ENABLED`, `TS_WEB_LISTEN`, `TS_WEB_PORT`, `TS_WEB_TOKEN` | `true`、`127.0.0.1:8095`（Docker 仅绑定回环 `8095`）、可选 Bearer 鉴权 |
 | **调试与线程控制** | `TS_ECHO_MODE`, `TS_LOG_TS_COMMANDS`, `ORT_NUM_THREADS`, `OMP_NUM_THREADS` | `false`，限制单线程 ORT/OMP（`1`） |

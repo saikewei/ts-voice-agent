@@ -68,6 +68,7 @@ const DEFAULT_MUSIC_BOT_RESUME_CMD: &str = "!play";
 const DEFAULT_MUSIC_BOT_STOP_CMD: &str = "!stop";
 const DEFAULT_MUSIC_BOT_NEXT_CMD: &str = "!next";
 const DEFAULT_MUSIC_BOT_CLEAR_CMD: &str = "!clear";
+const DEFAULT_BILI_PREFERRED_UPS: &[&str] = &["音乐私藏馆", "JLRS"];
 
 /// Runtime configuration loaded from optional TOML file and environment variables.
 #[derive(Clone)]
@@ -563,7 +564,12 @@ impl Config {
             bili_cookie: non_empty_env(env, "TS_BILI_COOKIE").or(file.bili_cookie),
             bili_preferred_ups: parse_csv_env(env, "TS_BILI_PREFERRED_UPS")
                 .or(file.bili_preferred_ups)
-                .unwrap_or_default()
+                .unwrap_or_else(|| {
+                    DEFAULT_BILI_PREFERRED_UPS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect()
+                })
                 .into_iter()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -864,6 +870,15 @@ mod tests {
         assert!(!dbg.contains("web-secret-tok"));
         assert!(!dbg.contains("bili-secret-sess"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn default_preferred_ups_include_music_mv_uploaders() {
+        let cfg = Config::for_tests();
+        assert_eq!(
+            cfg.bili_preferred_ups,
+            vec!["音乐私藏馆".to_string(), "JLRS".to_string()]
+        );
     }
 
     #[test]

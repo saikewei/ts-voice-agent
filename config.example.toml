@@ -52,7 +52,7 @@ dashscope_voice_enrollment_url = "https://dashscope.aliyuncs.com/api/v1/services
 channel_history_enabled = true
 channel_history_secs = 60
 
-bili_preferred_ups = []
+bili_preferred_ups = ["音乐私藏馆", "JLRS"]
 music_bot_play_prefix = "!b"
 music_bot_pause_cmd = "!pause"
 music_bot_resume_cmd = "!play"
