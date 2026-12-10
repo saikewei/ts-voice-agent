@@ -827,6 +827,8 @@ async fn search_music(
 #[derive(Deserialize)]
 struct PlayMusicRequest {
     bvid: String,
+    #[serde(default)]
+    enqueue: bool,
 }
 
 async fn play_music_bvid(
@@ -843,13 +845,14 @@ async fn play_music_bvid(
     match state
         .app
         .music_manager
-        .play_bvid(bvid, "控制台", false)
+        .play_bvid(bvid, "控制台", false, req.enqueue)
         .await
     {
         Ok(record) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "ok": true,
+                "enqueue": req.enqueue,
                 "played": record,
             })),
         )
@@ -1822,7 +1825,7 @@ mod tests {
             .unwrap();
         assert_eq!(bad_ctrl.status(), StatusCode::BAD_REQUEST);
 
-        // 3. Valid play + pause control + settings update
+        // 3. Valid play + enqueue + pause + previous + settings update
         let play_ok = router
             .clone()
             .oneshot(
@@ -1836,6 +1839,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(play_ok.status(), StatusCode::OK);
+
+        let enqueue_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/play")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"bvid":"BV1xx411c7mD","enqueue":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enqueue_ok.status(), StatusCode::OK);
 
         let ctrl_ok = router
             .clone()
@@ -1851,6 +1868,20 @@ mod tests {
             .unwrap();
         assert_eq!(ctrl_ok.status(), StatusCode::OK);
 
+        let prev_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/music/control")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"previous"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prev_ok.status(), StatusCode::OK);
+
         let settings_ok = router
             .clone()
             .oneshot(
@@ -1859,7 +1890,7 @@ mod tests {
                     .uri("/api/music/settings")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"play_prefix":"!b","pause_cmd":"!pause","resume_cmd":"!play","stop_cmd":"!stop","next_cmd":"!next","clear_cmd":"!clear","bot_nickname":"音响"}"#,
+                        r#"{"play_prefix":"!b v","add_prefix":"!b add","pause_cmd":"!pause","resume_cmd":"!play","stop_cmd":"!stop","next_cmd":"!b next","prev_cmd":"!b pre","clear_cmd":"!b clear","bot_nickname":"音响"}"#,
                     ))
                     .unwrap(),
             )
@@ -1882,12 +1913,22 @@ mod tests {
             .unwrap();
         let snap_json: serde_json::Value = serde_json::from_slice(&snap_bytes).unwrap();
         assert_eq!(snap_json["settings"]["bot_nickname"], "音响");
+        assert_eq!(snap_json["settings"]["play_prefix"], "!b v");
+        assert_eq!(snap_json["settings"]["add_prefix"], "!b add");
+        assert_eq!(snap_json["settings"]["next_cmd"], "!b next");
+        assert_eq!(snap_json["settings"]["prev_cmd"], "!b pre");
+        assert_eq!(snap_json["settings"]["clear_cmd"], "!b clear");
         assert_eq!(snap_json["recent_plays"][0]["bvid"], "BV1xx411c7mD");
 
         let (texts, refreshed) = coord.await.unwrap();
         assert_eq!(
             texts,
-            vec!["!b BV1xx411c7mD".to_string(), "!pause".to_string()]
+            vec![
+                "!b v BV1xx411c7mD".to_string(),
+                "!b add BV1xx411c7mD".to_string(),
+                "!pause".to_string(),
+                "!b pre".to_string(),
+            ]
         );
         assert!(refreshed);
     }

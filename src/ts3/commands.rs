@@ -32,6 +32,7 @@ pub enum ChatCommand {
     },
     PlaySong {
         query: Option<String>,
+        enqueue: bool,
     },
     MusicControl {
         action: Option<String>,
@@ -173,7 +174,22 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
             } else {
                 Some(clean.to_string())
             };
-            Some(ChatCommand::PlaySong { query })
+            Some(ChatCommand::PlaySong {
+                query,
+                enqueue: false,
+            })
+        }
+        "addsong" | "加歌" | "加入队列" => {
+            let clean = tail.trim();
+            let query = if clean.is_empty() {
+                None
+            } else {
+                Some(clean.to_string())
+            };
+            Some(ChatCommand::PlaySong {
+                query,
+                enqueue: true,
+            })
         }
         "mctrl" | "音响" => {
             let clean = tail.trim();
@@ -186,6 +202,9 @@ pub fn parse_chat_command(raw: &str) -> Option<ChatCommand> {
         }
         "切歌" | "下一首" => Some(ChatCommand::MusicControl {
             action: Some("next".to_string()),
+        }),
+        "上一首" => Some(ChatCommand::MusicControl {
+            action: Some("previous".to_string()),
         }),
         "暂停音乐" => Some(ChatCommand::MusicControl {
             action: Some("pause".to_string()),
@@ -231,8 +250,8 @@ pub fn help_text() -> &'static str {
      • #delvoice <音色名>  — 删除已复刻的音色\n\
      • #nick <新昵称|reset>  — 临时修改机器人 TS 昵称（3~30 字符，重启恢复默认）\n\
      • #vol [0~100|+10|-10|mute|reset]  — 查看或实时调整机器人播报音量（默认 50，实时生效）\n\
-     • #song <歌名/歌手>  — 在 B 站搜索最佳 MV 并触发频道音响 (!b) 点歌\n\
-     • #mctrl <pause|play|next|stop|clear>  — 控制频道音响（也可用 #暂停音乐 / #继续播放 / #切歌 / #停止音乐）\n\
+     • #song <歌名/歌手>  — 在 B 站搜索最佳 MV 并立即播放 (!b v <BV号>)（用 #addsong / #加歌 改为加入播放队列 !b add）\n\
+     • #mctrl <pause|play|next|prev|stop|clear>  — 控制频道音响（也可用 #暂停音乐 / #继续播放 / #切歌 / #上一首 / #停止音乐）\n\
      • #biliup [list|add <UP主>|del <UP主>]  — 管理优先推荐的 MV UP 主列表\n\
      • #stop  — 立即打断当前说话\n\
      • #clear — 清空对话上下文"
@@ -498,12 +517,23 @@ mod tests {
         assert_eq!(
             parse_chat_command("#song 周杰伦 晴天"),
             Some(ChatCommand::PlaySong {
-                query: Some("周杰伦 晴天".to_string())
+                query: Some("周杰伦 晴天".to_string()),
+                enqueue: false,
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#addsong 晴天"),
+            Some(ChatCommand::PlaySong {
+                query: Some("晴天".to_string()),
+                enqueue: true,
             })
         );
         assert_eq!(
             parse_chat_command("#点歌"),
-            Some(ChatCommand::PlaySong { query: None })
+            Some(ChatCommand::PlaySong {
+                query: None,
+                enqueue: false,
+            })
         );
         assert_eq!(
             parse_chat_command("#mctrl pause"),
@@ -515,6 +545,12 @@ mod tests {
             parse_chat_command("#切歌"),
             Some(ChatCommand::MusicControl {
                 action: Some("next".to_string())
+            })
+        );
+        assert_eq!(
+            parse_chat_command("#上一首"),
+            Some(ChatCommand::MusicControl {
+                action: Some("previous".to_string())
             })
         );
         assert_eq!(

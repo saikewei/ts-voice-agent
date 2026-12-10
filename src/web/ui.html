@@ -876,7 +876,7 @@
     }
     .music-settings-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 8px;
     }
     @media (max-width: 720px) {
@@ -1255,6 +1255,7 @@
               B 站语音点歌与音响控制
             </h2>
             <div class="field-row">
+              <button type="button" class="btn btn-sm" data-mctrl="previous">上一首</button>
               <button type="button" class="btn btn-sm" data-mctrl="resume">继续</button>
               <button type="button" class="btn btn-sm" data-mctrl="pause">暂停</button>
               <button type="button" class="btn btn-sm" data-mctrl="next">下一首</button>
@@ -1288,7 +1289,7 @@
 
             <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 2px;">
               <span style="font-size: 12px; font-weight: 600; color: var(--text-muted);">最近点歌记录</span>
-              <span style="font-size: 11.5px; color: var(--text-dim);">指令：<span class="mono">#song</span> / <span class="mono">#切歌</span> / <span class="mono">#暂停音乐</span></span>
+              <span style="font-size: 11.5px; color: var(--text-dim);">指令：<span class="mono">#song</span> / <span class="mono">#addsong</span> / <span class="mono">#切歌</span> / <span class="mono">#暂停音乐</span></span>
             </div>
             <div id="music-recent-list" class="rem-list">
               <div class="empty-state">暂无点歌记录</div>
@@ -1298,8 +1299,11 @@
               <summary style="cursor: pointer; font-size: 12px; color: var(--text-muted); user-select: none;">音响聊天命令与音频屏蔽设置</summary>
               <form id="form-music-settings" style="display: flex; flex-direction: column; gap: 8px; margin-top: 10px;">
                 <div class="music-settings-grid">
-                  <label style="font-size: 11.5px; color: var(--text-dim);">点歌前缀
-                    <input id="mset-play-prefix" class="mono" type="text" placeholder="!b" />
+                  <label style="font-size: 11.5px; color: var(--text-dim);">立即播放
+                    <input id="mset-play-prefix" class="mono" type="text" placeholder="!b v" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">加入队列
+                    <input id="mset-add-prefix" class="mono" type="text" placeholder="!b add" />
                   </label>
                   <label style="font-size: 11.5px; color: var(--text-dim);">暂停命令
                     <input id="mset-pause-cmd" class="mono" type="text" placeholder="!pause" />
@@ -1311,10 +1315,13 @@
                     <input id="mset-stop-cmd" class="mono" type="text" placeholder="!stop" />
                   </label>
                   <label style="font-size: 11.5px; color: var(--text-dim);">下一首
-                    <input id="mset-next-cmd" class="mono" type="text" placeholder="!next" />
+                    <input id="mset-next-cmd" class="mono" type="text" placeholder="!b next" />
+                  </label>
+                  <label style="font-size: 11.5px; color: var(--text-dim);">上一首
+                    <input id="mset-prev-cmd" class="mono" type="text" placeholder="!b pre" />
                   </label>
                   <label style="font-size: 11.5px; color: var(--text-dim);">清空队列
-                    <input id="mset-clear-cmd" class="mono" type="text" placeholder="!clear" />
+                    <input id="mset-clear-cmd" class="mono" type="text" placeholder="!b clear" />
                   </label>
                 </div>
                 <div class="field-row" style="justify-content: space-between;">
@@ -2190,12 +2197,14 @@
           const activeEl = document.activeElement;
           const editingMusicSettings = activeEl && activeEl.id && activeEl.id.startsWith("mset-");
           if (!editingMusicSettings) {
-            $("mset-play-prefix").value = data.settings.play_prefix || "!b";
+            $("mset-play-prefix").value = data.settings.play_prefix || "!b v";
+            $("mset-add-prefix").value = data.settings.add_prefix || "!b add";
             $("mset-pause-cmd").value = data.settings.pause_cmd || "!pause";
             $("mset-resume-cmd").value = data.settings.resume_cmd || "!play";
             $("mset-stop-cmd").value = data.settings.stop_cmd || "!stop";
-            $("mset-next-cmd").value = data.settings.next_cmd || "!next";
-            $("mset-clear-cmd").value = data.settings.clear_cmd || "!clear";
+            $("mset-next-cmd").value = data.settings.next_cmd || "!b next";
+            $("mset-prev-cmd").value = data.settings.prev_cmd || "!b pre";
+            $("mset-clear-cmd").value = data.settings.clear_cmd || "!b clear";
             $("mset-bot-nick").value = data.settings.bot_nickname || "";
           }
         }
@@ -2263,11 +2272,18 @@
             favBtn.addEventListener("click", () => addPreferredUpByLabel(p.author));
             actions.appendChild(favBtn);
           }
+          const queueBtn = document.createElement("button");
+          queueBtn.type = "button";
+          queueBtn.className = "btn btn-sm";
+          queueBtn.textContent = "加队列";
+          queueBtn.addEventListener("click", () => playBvidFromUi(p.bvid, queueBtn, true));
+          actions.appendChild(queueBtn);
+
           const replayBtn = document.createElement("button");
           replayBtn.type = "button";
           replayBtn.className = "btn btn-sm btn-primary";
           replayBtn.textContent = "再点";
-          replayBtn.addEventListener("click", () => playBvidFromUi(p.bvid, replayBtn));
+          replayBtn.addEventListener("click", () => playBvidFromUi(p.bvid, replayBtn, false));
           actions.appendChild(replayBtn);
 
           row.appendChild(main);
@@ -2319,11 +2335,18 @@
             favBtn.addEventListener("click", () => addPreferredUpByLabel(c.author));
             actions.appendChild(favBtn);
           }
+          const queueBtn = document.createElement("button");
+          queueBtn.type = "button";
+          queueBtn.className = "btn btn-sm";
+          queueBtn.textContent = "加队列";
+          queueBtn.addEventListener("click", () => playBvidFromUi(c.bvid, queueBtn, true));
+          actions.appendChild(queueBtn);
+
           const playBtn = document.createElement("button");
           playBtn.type = "button";
           playBtn.className = "btn btn-sm btn-primary";
           playBtn.textContent = "点播";
-          playBtn.addEventListener("click", () => playBvidFromUi(c.bvid, playBtn));
+          playBtn.addEventListener("click", () => playBvidFromUi(c.bvid, playBtn, false));
           actions.appendChild(playBtn);
 
           row.appendChild(main);
@@ -2332,15 +2355,15 @@
         }
       }
 
-      async function playBvidFromUi(bvid, btn) {
+      async function playBvidFromUi(bvid, btn, enqueue = false) {
         if (btn) btn.disabled = true;
         try {
           const res = await apiFetch("/api/music/play", {
             method: "POST",
-            body: JSON.stringify({ bvid })
+            body: JSON.stringify({ bvid, enqueue: Boolean(enqueue) })
           });
           const title = (res && res.played && res.played.title) || bvid;
-          toast("已发送点歌指令：" + title);
+          toast((enqueue ? "已加入队列：" : "已发送点歌指令：") + title);
           state.lastMusicJson = "";
           await refreshAll();
         } catch (err) {
@@ -2902,10 +2925,12 @@
             method: "POST",
             body: JSON.stringify({
               play_prefix: $("mset-play-prefix").value.trim(),
+              add_prefix: $("mset-add-prefix").value.trim(),
               pause_cmd: $("mset-pause-cmd").value.trim(),
               resume_cmd: $("mset-resume-cmd").value.trim(),
               stop_cmd: $("mset-stop-cmd").value.trim(),
               next_cmd: $("mset-next-cmd").value.trim(),
+              prev_cmd: $("mset-prev-cmd").value.trim(),
               clear_cmd: $("mset-clear-cmd").value.trim(),
               bot_nickname: $("mset-bot-nick").value.trim() || null
             })

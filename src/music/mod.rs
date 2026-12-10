@@ -44,6 +44,7 @@ pub enum MusicControlAction {
     Resume,
     Stop,
     Next,
+    Previous,
     Clear,
 }
 
@@ -57,6 +58,7 @@ impl MusicControlAction {
             }
             "stop" | "停止" | "停止播放" | "停止放歌" | "停" => Some(Self::Stop),
             "next" | "skip" | "下一首" | "切歌" | "跳过" => Some(Self::Next),
+            "prev" | "previous" | "pre" | "上一首" | "前一首" => Some(Self::Previous),
             "clear" | "empty" | "清空" | "清空队列" | "清空歌单" => Some(Self::Clear),
             _ => None,
         }
@@ -68,19 +70,32 @@ impl MusicControlAction {
             Self::Resume => "继续播放",
             Self::Stop => "停止播放",
             Self::Next => "切换下一首",
+            Self::Previous => "切换上一首",
             Self::Clear => "清空队列",
         }
     }
+}
+
+fn default_add_prefix() -> String {
+    "!b add".to_string()
+}
+
+fn default_prev_cmd() -> String {
+    "!b pre".to_string()
 }
 
 /// Persisted settings for controlling the external TS3 music bot and filtering its audio stream.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MusicBotSettings {
     pub play_prefix: String,
+    #[serde(default = "default_add_prefix")]
+    pub add_prefix: String,
     pub pause_cmd: String,
     pub resume_cmd: String,
     pub stop_cmd: String,
     pub next_cmd: String,
+    #[serde(default = "default_prev_cmd")]
+    pub prev_cmd: String,
     pub clear_cmd: String,
     pub bot_nickname: Option<String>,
 }
@@ -89,10 +104,12 @@ impl MusicBotSettings {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             play_prefix: cfg.music_bot_play_prefix.clone(),
+            add_prefix: cfg.music_bot_add_prefix.clone(),
             pause_cmd: cfg.music_bot_pause_cmd.clone(),
             resume_cmd: cfg.music_bot_resume_cmd.clone(),
             stop_cmd: cfg.music_bot_stop_cmd.clone(),
             next_cmd: cfg.music_bot_next_cmd.clone(),
+            prev_cmd: cfg.music_bot_prev_cmd.clone(),
             clear_cmd: cfg.music_bot_clear_cmd.clone(),
             bot_nickname: cfg.music_bot_nickname.clone(),
         }
@@ -126,11 +143,13 @@ impl MusicBotSettings {
         };
 
         Ok(Self {
-            play_prefix: norm_cmd("点歌命令前缀", &self.play_prefix)?,
+            play_prefix: norm_cmd("立即播放前缀", &self.play_prefix)?,
+            add_prefix: norm_cmd("加入队列前缀", &self.add_prefix)?,
             pause_cmd: norm_cmd("暂停命令", &self.pause_cmd)?,
             resume_cmd: norm_cmd("播放/继续命令", &self.resume_cmd)?,
             stop_cmd: norm_cmd("停止命令", &self.stop_cmd)?,
             next_cmd: norm_cmd("下一首命令", &self.next_cmd)?,
+            prev_cmd: norm_cmd("上一首命令", &self.prev_cmd)?,
             clear_cmd: norm_cmd("清空队列命令", &self.clear_cmd)?,
             bot_nickname,
         })
@@ -142,6 +161,7 @@ impl MusicBotSettings {
             MusicControlAction::Resume => &self.resume_cmd,
             MusicControlAction::Stop => &self.stop_cmd,
             MusicControlAction::Next => &self.next_cmd,
+            MusicControlAction::Previous => &self.prev_cmd,
             MusicControlAction::Clear => &self.clear_cmd,
         }
     }
@@ -1401,12 +1421,14 @@ impl MusicManager {
         }
     }
 
-    /// Dispatch `!b <bvid>` to the TS3 channel, enforcing verified search results when requested by LLM.
+    /// Dispatch `!b v <bvid>` (or `!b add <bvid>` when `enqueue`) to the TS3 channel,
+    /// enforcing verified search results when requested by LLM.
     pub async fn play_bvid(
         &self,
         raw_bvid: &str,
         requested_by: &str,
         require_verified_candidate: bool,
+        enqueue: bool,
     ) -> Result<PlayedSongRecord> {
         let bvid = raw_bvid.trim();
         if !is_valid_bvid(bvid) {
@@ -1435,7 +1457,12 @@ impl MusicManager {
             bail!("BV 号 {bvid} 不在本次检索候选列表中，禁止猜测或编造 BV 号，请先调用 search_bilibili_music 搜索。");
         }
 
-        let prefix = self.settings().play_prefix;
+        let settings = self.settings();
+        let prefix = if enqueue {
+            settings.add_prefix
+        } else {
+            settings.play_prefix
+        };
         let chat_cmd = format!("{prefix} {bvid}");
         self.send_channel_command(&chat_cmd).await?;
 
@@ -1728,7 +1755,7 @@ mod tests {
 
         // Unverified BV rejected when require_verified_candidate == true
         let err = mgr
-            .play_bvid("BV1yyyyyyyyy", "tester", true)
+            .play_bvid("BV1yyyyyyyyy", "tester", true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("不在本次检索候选列表中"));
@@ -1736,7 +1763,7 @@ mod tests {
         let mgr_ref = Arc::clone(&mgr);
         let responder = tokio::spawn(async move {
             let mut sent = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..8 {
                 if let Some(ControlCommand::SendChannelText { text, reply }) = rx.recv().await {
                     sent.push(text);
                     let _ = reply.send(Ok(()));
@@ -1746,10 +1773,14 @@ mod tests {
         });
 
         let rec = mgr_ref
-            .play_bvid("BV1xx411c7mD", "tester", true)
+            .play_bvid("BV1xx411c7mD", "tester", true, false)
             .await
             .unwrap();
         assert_eq!(rec.bvid, "BV1xx411c7mD");
+        mgr_ref
+            .play_bvid("BV1xx411c7mD", "tester", true, true)
+            .await
+            .unwrap();
         assert_eq!(
             mgr_ref
                 .control_playback(MusicControlAction::Pause)
@@ -1757,11 +1788,55 @@ mod tests {
                 .unwrap(),
             "!pause"
         );
+        assert_eq!(
+            mgr_ref
+                .control_playback(MusicControlAction::Resume)
+                .await
+                .unwrap(),
+            "!play"
+        );
+        assert_eq!(
+            mgr_ref
+                .control_playback(MusicControlAction::Stop)
+                .await
+                .unwrap(),
+            "!stop"
+        );
+        assert_eq!(
+            mgr_ref
+                .control_playback(MusicControlAction::Next)
+                .await
+                .unwrap(),
+            "!b next"
+        );
+        assert_eq!(
+            mgr_ref
+                .control_playback(MusicControlAction::Previous)
+                .await
+                .unwrap(),
+            "!b pre"
+        );
+        assert_eq!(
+            mgr_ref
+                .control_playback(MusicControlAction::Clear)
+                .await
+                .unwrap(),
+            "!b clear"
+        );
 
         let sent = responder.await.unwrap();
         assert_eq!(
             sent,
-            vec!["!b BV1xx411c7mD".to_string(), "!pause".to_string()]
+            vec![
+                "!b v BV1xx411c7mD".to_string(),
+                "!b add BV1xx411c7mD".to_string(),
+                "!pause".to_string(),
+                "!play".to_string(),
+                "!stop".to_string(),
+                "!b next".to_string(),
+                "!b pre".to_string(),
+                "!b clear".to_string(),
+            ]
         );
     }
 

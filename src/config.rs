@@ -62,12 +62,14 @@ const DEFAULT_VOICE_CLONE_MODEL: &str = "cosyvoice-v3-flash";
 const DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization";
 const DEFAULT_CHANNEL_HISTORY_ENABLED: bool = true;
-const DEFAULT_MUSIC_BOT_PLAY_PREFIX: &str = "!b";
+const DEFAULT_MUSIC_BOT_PLAY_PREFIX: &str = "!b v";
+const DEFAULT_MUSIC_BOT_ADD_PREFIX: &str = "!b add";
 const DEFAULT_MUSIC_BOT_PAUSE_CMD: &str = "!pause";
 const DEFAULT_MUSIC_BOT_RESUME_CMD: &str = "!play";
 const DEFAULT_MUSIC_BOT_STOP_CMD: &str = "!stop";
-const DEFAULT_MUSIC_BOT_NEXT_CMD: &str = "!next";
-const DEFAULT_MUSIC_BOT_CLEAR_CMD: &str = "!clear";
+const DEFAULT_MUSIC_BOT_NEXT_CMD: &str = "!b next";
+const DEFAULT_MUSIC_BOT_PREV_CMD: &str = "!b pre";
+const DEFAULT_MUSIC_BOT_CLEAR_CMD: &str = "!b clear";
 
 /// Runtime configuration loaded from optional TOML file and environment variables.
 #[derive(Clone)]
@@ -139,10 +141,12 @@ pub struct Config {
     pub bili_cookie: Option<String>,
     pub bili_preferred_ups: Vec<String>,
     pub music_bot_play_prefix: String,
+    pub music_bot_add_prefix: String,
     pub music_bot_pause_cmd: String,
     pub music_bot_resume_cmd: String,
     pub music_bot_stop_cmd: String,
     pub music_bot_next_cmd: String,
+    pub music_bot_prev_cmd: String,
     pub music_bot_clear_cmd: String,
     pub music_bot_nickname: Option<String>,
 }
@@ -235,10 +239,12 @@ impl fmt::Debug for Config {
             )
             .field("bili_preferred_ups", &self.bili_preferred_ups)
             .field("music_bot_play_prefix", &self.music_bot_play_prefix)
+            .field("music_bot_add_prefix", &self.music_bot_add_prefix)
             .field("music_bot_pause_cmd", &self.music_bot_pause_cmd)
             .field("music_bot_resume_cmd", &self.music_bot_resume_cmd)
             .field("music_bot_stop_cmd", &self.music_bot_stop_cmd)
             .field("music_bot_next_cmd", &self.music_bot_next_cmd)
+            .field("music_bot_prev_cmd", &self.music_bot_prev_cmd)
             .field("music_bot_clear_cmd", &self.music_bot_clear_cmd)
             .field("music_bot_nickname", &self.music_bot_nickname)
             .finish()
@@ -315,10 +321,12 @@ struct FileConfig {
     bili_cookie: Option<String>,
     bili_preferred_ups: Option<Vec<String>>,
     music_bot_play_prefix: Option<String>,
+    music_bot_add_prefix: Option<String>,
     music_bot_pause_cmd: Option<String>,
     music_bot_resume_cmd: Option<String>,
     music_bot_stop_cmd: Option<String>,
     music_bot_next_cmd: Option<String>,
+    music_bot_prev_cmd: Option<String>,
     music_bot_clear_cmd: Option<String>,
     music_bot_nickname: Option<String>,
 }
@@ -571,6 +579,9 @@ impl Config {
             music_bot_play_prefix: non_empty_env(env, "TS_MUSIC_BOT_PLAY_PREFIX")
                 .or(file.music_bot_play_prefix)
                 .unwrap_or_else(|| DEFAULT_MUSIC_BOT_PLAY_PREFIX.to_string()),
+            music_bot_add_prefix: non_empty_env(env, "TS_MUSIC_BOT_ADD_PREFIX")
+                .or(file.music_bot_add_prefix)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_ADD_PREFIX.to_string()),
             music_bot_pause_cmd: non_empty_env(env, "TS_MUSIC_BOT_PAUSE_CMD")
                 .or(file.music_bot_pause_cmd)
                 .unwrap_or_else(|| DEFAULT_MUSIC_BOT_PAUSE_CMD.to_string()),
@@ -583,6 +594,9 @@ impl Config {
             music_bot_next_cmd: non_empty_env(env, "TS_MUSIC_BOT_NEXT_CMD")
                 .or(file.music_bot_next_cmd)
                 .unwrap_or_else(|| DEFAULT_MUSIC_BOT_NEXT_CMD.to_string()),
+            music_bot_prev_cmd: non_empty_env(env, "TS_MUSIC_BOT_PREV_CMD")
+                .or(file.music_bot_prev_cmd)
+                .unwrap_or_else(|| DEFAULT_MUSIC_BOT_PREV_CMD.to_string()),
             music_bot_clear_cmd: non_empty_env(env, "TS_MUSIC_BOT_CLEAR_CMD")
                 .or(file.music_bot_clear_cmd)
                 .unwrap_or_else(|| DEFAULT_MUSIC_BOT_CLEAR_CMD.to_string()),
@@ -691,10 +705,12 @@ impl Config {
         }
         for (name, val) in [
             ("TS_MUSIC_BOT_PLAY_PREFIX", &self.music_bot_play_prefix),
+            ("TS_MUSIC_BOT_ADD_PREFIX", &self.music_bot_add_prefix),
             ("TS_MUSIC_BOT_PAUSE_CMD", &self.music_bot_pause_cmd),
             ("TS_MUSIC_BOT_RESUME_CMD", &self.music_bot_resume_cmd),
             ("TS_MUSIC_BOT_STOP_CMD", &self.music_bot_stop_cmd),
             ("TS_MUSIC_BOT_NEXT_CMD", &self.music_bot_next_cmd),
+            ("TS_MUSIC_BOT_PREV_CMD", &self.music_bot_prev_cmd),
             ("TS_MUSIC_BOT_CLEAR_CMD", &self.music_bot_clear_cmd),
         ] {
             if val.trim().is_empty() || val.chars().any(char::is_control) {
@@ -849,12 +865,14 @@ mod tests {
                 "UP主乙".to_string()
             ]
         );
-        assert_eq!(cfg.music_bot_play_prefix, "!b");
+        assert_eq!(cfg.music_bot_play_prefix, "!b v");
+        assert_eq!(cfg.music_bot_add_prefix, "!b add");
         assert_eq!(cfg.music_bot_pause_cmd, "!pause");
         assert_eq!(cfg.music_bot_resume_cmd, "!play");
         assert_eq!(cfg.music_bot_stop_cmd, "!stop");
-        assert_eq!(cfg.music_bot_next_cmd, "!next");
-        assert_eq!(cfg.music_bot_clear_cmd, "!clear");
+        assert_eq!(cfg.music_bot_next_cmd, "!b next");
+        assert_eq!(cfg.music_bot_prev_cmd, "!b pre");
+        assert_eq!(cfg.music_bot_clear_cmd, "!b clear");
 
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("file-secret-password"));

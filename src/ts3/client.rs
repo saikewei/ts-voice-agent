@@ -1230,7 +1230,7 @@ fn handle_chat_command(
                 TurnInput::Text(text),
             ));
         }
-        ChatCommand::PlaySong { query } => {
+        ChatCommand::PlaySong { query, enqueue } => {
             let Some(query) = query
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1238,7 +1238,11 @@ fn handle_chat_command(
                 send_reply_text(
                     con,
                     reply_target,
-                    "用法：#song <歌名或歌手>（示例：#song 周杰伦 晴天）",
+                    if enqueue {
+                        "用法：#addsong <歌名或歌手>（示例：#addsong 周杰伦 晴天）"
+                    } else {
+                        "用法：#song <歌名或歌手>（示例：#song 周杰伦 晴天）"
+                    },
                 );
                 return;
             };
@@ -1258,10 +1262,18 @@ fn handle_chat_command(
                 {
                     Ok(cands) => {
                         if let Some(top) = cands.first() {
-                            match mm.play_bvid(&top.bvid, &requester, true).await {
+                            match mm.play_bvid(&top.bvid, &requester, true, enqueue).await {
                                 Ok(rec) => format!(
-                                    "🎵 已点播：{}（UP主：{}，时长：{}，{}）",
-                                    rec.title, rec.author, rec.duration, rec.bvid
+                                    "{}：{}（UP主：{}，时长：{}，{}）",
+                                    if enqueue {
+                                        "📝 已加入队列"
+                                    } else {
+                                        "🎵 已点播"
+                                    },
+                                    rec.title,
+                                    rec.author,
+                                    rec.duration,
+                                    rec.bvid
                                 ),
                                 Err(err) => format!("❌ 点歌失败：{err}"),
                             }
@@ -1282,7 +1294,7 @@ fn handle_chat_command(
                 send_reply_text(
                     con,
                     reply_target,
-                    "用法：#mctrl <pause|play|next|stop|clear>（或直接用 #暂停音乐 / #继续播放 / #切歌 / #停止音乐）",
+                    "用法：#mctrl <pause|play|next|prev|stop|clear>（或直接用 #暂停音乐 / #继续播放 / #切歌 / #上一首 / #停止音乐）",
                 );
                 return;
             };
@@ -1291,7 +1303,7 @@ fn handle_chat_command(
                     con,
                     reply_target,
                     &format!(
-                        "❌ 不支持的音响指令「{raw}」，可选：pause / play / next / stop / clear"
+                        "❌ 不支持的音响指令「{raw}」，可选：pause / play / next / prev / stop / clear"
                     ),
                 );
                 return;

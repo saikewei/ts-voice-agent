@@ -53,12 +53,14 @@ channel_history_enabled = true
 channel_history_secs = 60
 
 bili_preferred_ups = []
-music_bot_play_prefix = "!b"
+music_bot_play_prefix = "!b v"
+music_bot_add_prefix = "!b add"
 music_bot_pause_cmd = "!pause"
 music_bot_resume_cmd = "!play"
 music_bot_stop_cmd = "!stop"
-music_bot_next_cmd = "!next"
-music_bot_clear_cmd = "!clear"
+music_bot_next_cmd = "!b next"
+music_bot_prev_cmd = "!b pre"
+music_bot_clear_cmd = "!b clear"
 # music_bot_nickname = "音响"
 
 reminder_store = "auto"
