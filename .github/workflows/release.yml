@@ -49,6 +49,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: static-opus
 
       - name: Install prebuilt sherpa-onnx shared libraries
         run: |
@@ -64,6 +66,7 @@ jobs:
           echo "LD_LIBRARY_PATH=/tmp/sherpa-onnx/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "LIBOPUS_STATIC=1" >> "$GITHUB_ENV"
           echo "LIBOPUS_NO_PKG=1" >> "$GITHUB_ENV"
+          echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
 
       - name: Format, lint, and unit tests
         run: |
@@ -174,6 +177,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: static-opus
 
       - name: Build portable Linux x86_64 tarball (glibc 2.35)
         env:
@@ -182,6 +187,7 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64-v2"
           LIBOPUS_STATIC: "1"
           LIBOPUS_NO_PKG: "1"
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: |
           set -eu
           mkdir -p /tmp/sherpa-onnx

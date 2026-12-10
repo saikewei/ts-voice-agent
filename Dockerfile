@@ -64,7 +64,8 @@ COPY --from=sherpa-libs /opt/sherpa-onnx /opt/sherpa-onnx
 ENV RUSTFLAGS="-C target-cpu=x86-64-v2" \
     SHERPA_ONNX_LIB_DIR="/opt/sherpa-onnx/lib" \
     LIBOPUS_STATIC=1 \
-    LIBOPUS_NO_PKG=1
+    LIBOPUS_NO_PKG=1 \
+    CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 # Stage 4: Compute dependency recipe for caching third-party crates.
 FROM chef AS planner
