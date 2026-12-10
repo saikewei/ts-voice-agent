@@ -1,6 +1,6 @@
 [package]
 name = "ts-voice-agent"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Low-memory resident TeamSpeak 3 voice AI assistant"
 license = "MIT"
