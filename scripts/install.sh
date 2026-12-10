@@ -2,13 +2,14 @@
 # One-step interactive installer for ts-voice-agent (Docker Compose or Linux x86_64 bare-metal).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/saikewei/ts-voice-agent/main/scripts/install.sh | sh
-#   sh scripts/install.sh [--mode docker|native] [--dir PATH] [--version TAG] [--repo OWNER/REPO]
+#   sh scripts/install.sh [--mode docker|native] [--dir PATH] [--version TAG] [--repo OWNER/REPO] [-y|--non-interactive]
 set -eu
 
 REPO=${TS_INSTALL_REPO:-saikewei/ts-voice-agent}
 MODE=""
 INSTALL_DIR=""
 VERSION=${TS_INSTALL_VERSION:-latest}
+NON_INTERACTIVE=${TS_INSTALL_NON_INTERACTIVE:-0}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -28,6 +29,10 @@ while [ "$#" -gt 0 ]; do
       REPO=${2:?--repo requires owner/repo}
       shift 2
       ;;
+    -y|--yes|--non-interactive)
+      NON_INTERACTIVE=1
+      shift 1
+      ;;
     -h|--help)
       cat <<'EOF'
 Usage: install.sh [OPTIONS]
@@ -37,6 +42,7 @@ Options:
   --dir <path>             Target installation directory
   --version <tag|latest>   Release version tag (default: latest)
   --repo <owner/repo>      GitHub repository (default: saikewei/ts-voice-agent)
+  -y, --non-interactive    Do not prompt /dev/tty; read options from environment
   -h, --help               Show this help
 EOF
       exit 0
@@ -61,6 +67,10 @@ need_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "Required command not found: $1"
 }
 
+has_tty() {
+  ( exec </dev/tty >/dev/tty ) 2>/dev/null
+}
+
 prompt() {
   _var=$1
   _msg=$2
@@ -68,7 +78,7 @@ prompt() {
   _secret=${4:-0}
   _val=""
 
-  if [ -r /dev/tty ]; then
+  if [ "$NON_INTERACTIVE" != "1" ] && has_tty; then
     if [ -n "$_default" ]; then
       printf '%s [%s]: ' "$_msg" "$_default" >/dev/tty
     else
