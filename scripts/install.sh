@@ -72,43 +72,43 @@ has_tty() {
 }
 
 prompt() {
-  _var=$1
-  _msg=$2
-  _default=${3:-}
-  _secret=${4:-0}
-  _val=""
+  _p_var=$1
+  _p_msg=$2
+  _p_default=${3:-}
+  _p_secret=${4:-0}
+  _p_val=""
 
   if [ "$NON_INTERACTIVE" != "1" ] && has_tty; then
-    if [ -n "$_default" ]; then
-      printf '%s [%s]: ' "$_msg" "$_default" >/dev/tty
+    if [ -n "$_p_default" ]; then
+      printf '%s [%s]: ' "$_p_msg" "$_p_default" >/dev/tty
     else
-      printf '%s: ' "$_msg" >/dev/tty
+      printf '%s: ' "$_p_msg" >/dev/tty
     fi
-    if [ "$_secret" = "1" ] && command -v stty >/dev/null 2>&1; then
+    if [ "$_p_secret" = "1" ] && command -v stty >/dev/null 2>&1; then
       stty -echo </dev/tty 2>/dev/null || true
-      IFS= read -r _val </dev/tty || _val=""
+      IFS= read -r _p_val </dev/tty || _p_val=""
       stty echo </dev/tty 2>/dev/null || true
       printf '\n' >/dev/tty
     else
-      IFS= read -r _val </dev/tty || _val=""
+      IFS= read -r _p_val </dev/tty || _p_val=""
     fi
   fi
 
-  if [ -z "$_val" ]; then
-    _val=$_default
+  if [ -z "$_p_val" ]; then
+    _p_val=$_p_default
   fi
-  eval "$_var=\$_val"
+  eval "$_p_var=\$_p_val"
 }
 
 prompt_yes_no() {
-  _var=$1
-  _msg=$2
-  _default=$3
-  _ans=""
-  prompt _ans "$_msg (y/n)" "$_default" 0
-  case "$_ans" in
-    y|Y|yes|YES|true|1) eval "$_var=true" ;;
-    *) eval "$_var=false" ;;
+  _yn_var=$1
+  _yn_msg=$2
+  _yn_default=$3
+  _yn_ans=""
+  prompt _yn_ans "$_yn_msg (y/n)" "$_yn_default" 0
+  case "$_yn_ans" in
+    y|Y|yes|YES|true|1) eval "$_yn_var=true" ;;
+    *) eval "$_yn_var=false" ;;
   esac
 }
 
@@ -239,7 +239,7 @@ else
   TS_WEB_LISTEN="127.0.0.1:8095"
 fi
 
-prompt_yes_no TS_MUSIC_BOT_ENABLED "Do you have a TS3AudioBot in your channel for voice song requests?" "n"
+prompt_yes_no TS_MUSIC_BOT_ENABLED "Do you have a TS3AudioBot in your channel for voice song requests?" "${TS_MUSIC_BOT_ENABLED:-n}"
 
 if [ "$TS_WEB_BIND" = "0.0.0.0" ]; then
   _display_web_url="http://<your-server-ip>:8095"
@@ -270,9 +270,21 @@ if [ "$MODE" = "docker" ]; then
 else
   if [ "$VERSION" = "latest" ]; then
     say "Resolving latest release tag from GitHub..."
-    _api_json=$(fetch_text "https://api.github.com/repos/${REPO}/releases/latest")
-    VERSION=$(printf '%s\n' "$_api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
-    [ -n "$VERSION" ] || fail "Could not determine latest release tag from GitHub API; pass --version <tag>"
+    _resolved_url=""
+    if command -v curl >/dev/null 2>&1; then
+      _resolved_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)
+    fi
+    case "$_resolved_url" in
+      */releases/tag/*)
+        VERSION=$(printf '%s\n' "$_resolved_url" | sed 's|.*/releases/tag/||')
+        ;;
+    esac
+    if [ "$VERSION" = "latest" ] || [ -z "$VERSION" ]; then
+      _api_json=$(fetch_text "https://api.github.com/repos/${REPO}/releases/latest" || true)
+      VERSION=$(printf '%s\n' "$_api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    fi
+    [ -n "$VERSION" ] && [ "$VERSION" != "latest" ] || fail "Could not determine latest release tag from GitHub; pass --version <tag>"
+    say "Latest release tag: ${VERSION}"
   fi
 
   _bundle="ts-voice-agent-${VERSION}-linux-x86_64"
