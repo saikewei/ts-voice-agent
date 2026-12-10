@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use crate::config::Config;
 use crate::reminder::format_cst;
 use crate::state::ControlCommand;
+use crate::storage::{read_json_file, write_json_atomic};
 
 const BILI_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const BILI_HOME_REFERER: &str = "https://www.bilibili.com/";
@@ -966,31 +968,110 @@ pub trait MusicStore: Send + Sync {
 }
 
 pub async fn build_music_store(cfg: &Config) -> Result<Arc<dyn MusicStore>> {
-    let use_redis = match cfg.reminder_store.as_str() {
-        "memory" => false,
-        "redis" => true,
-        _ => cfg.redis_host.is_some(),
-    };
+    match cfg.resolved_store_backend() {
+        "redis" => {
+            let host = cfg
+                .redis_host
+                .as_deref()
+                .context("REDIS_HOST is required for Redis music store")?;
+            let store = RedisMusicStore::connect(
+                host,
+                cfg.redis_port,
+                cfg.redis_password.as_deref(),
+                cfg.redis_db,
+                &cfg.redis_key_prefix,
+            )
+            .await?;
+            Ok(Arc::new(store))
+        }
+        "file" => {
+            let path = cfg.resolved_data_dir().join("music.json");
+            let store = FileMusicStore::open(path).await?;
+            tracing::info!(path = %store.path.display(), "using local file music store");
+            Ok(Arc::new(store))
+        }
+        _ => {
+            tracing::info!(
+                "using in-memory music store (preferred MV uploaders and play history will not persist across restarts)"
+            );
+            Ok(Arc::new(MemoryMusicStore::default()))
+        }
+    }
+}
 
-    if use_redis {
-        let host = cfg
-            .redis_host
-            .as_deref()
-            .context("REDIS_HOST is required for Redis music store")?;
-        let store = RedisMusicStore::connect(
-            host,
-            cfg.redis_port,
-            cfg.redis_password.as_deref(),
-            cfg.redis_db,
-            &cfg.redis_key_prefix,
-        )
-        .await?;
-        Ok(Arc::new(store))
-    } else {
-        tracing::info!(
-            "using in-memory music store (preferred MV uploaders and play history will not persist across restarts)"
-        );
-        Ok(Arc::new(MemoryMusicStore::default()))
+/// Local JSON file-backed store for music bot settings, preferred uploaders, and play history.
+pub struct FileMusicStore {
+    path: PathBuf,
+    inner: AsyncMutex<FileMusicSnapshot>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct FileMusicSnapshot {
+    preferred_ups: Option<Vec<PreferredUp>>,
+    settings: Option<MusicBotSettings>,
+    recent_plays: VecDeque<PlayedSongRecord>,
+}
+
+impl FileMusicStore {
+    pub async fn open(path: PathBuf) -> Result<Self> {
+        let snapshot: FileMusicSnapshot = read_json_file(&path).await?.unwrap_or_default();
+        Ok(Self {
+            path,
+            inner: AsyncMutex::new(snapshot),
+        })
+    }
+}
+
+#[async_trait]
+impl MusicStore for FileMusicStore {
+    fn backend_name(&self) -> &'static str {
+        "file"
+    }
+
+    async fn list_preferred_ups(&self) -> Result<Option<Vec<PreferredUp>>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.preferred_ups.clone())
+    }
+
+    async fn save_preferred_ups(&self, ups: &[PreferredUp]) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        let mut next = guard.clone();
+        next.preferred_ups = Some(ups.to_vec());
+        write_json_atomic(&self.path, &next).await?;
+        *guard = next;
+        Ok(())
+    }
+
+    async fn get_settings(&self) -> Result<Option<MusicBotSettings>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.settings.clone())
+    }
+
+    async fn save_settings(&self, settings: &MusicBotSettings) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        let mut next = guard.clone();
+        next.settings = Some(settings.clone());
+        write_json_atomic(&self.path, &next).await?;
+        *guard = next;
+        Ok(())
+    }
+
+    async fn list_recent_plays(&self) -> Result<Vec<PlayedSongRecord>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.recent_plays.iter().cloned().collect())
+    }
+
+    async fn push_recent_play(&self, record: PlayedSongRecord) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        let mut next = guard.clone();
+        next.recent_plays.push_front(record);
+        while next.recent_plays.len() > MAX_RECENT_PLAYS {
+            next.recent_plays.pop_back();
+        }
+        write_json_atomic(&self.path, &next).await?;
+        *guard = next;
+        Ok(())
     }
 }
 
@@ -1967,5 +2048,53 @@ mod tests {
             "backend={} preferred_ups={persisted_labels:?}",
             store.backend_name()
         );
+    }
+
+    #[tokio::test]
+    async fn file_music_store_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts_voice_music_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = dir.join("music.json");
+
+        {
+            let store = FileMusicStore::open(path.clone()).await.unwrap();
+            assert_eq!(store.backend_name(), "file");
+            store
+                .save_preferred_ups(&[PreferredUp {
+                    label: "音乐私藏馆".to_string(),
+                    added_at_cst: "2026-12-10 12:00:00".to_string(),
+                }])
+                .await
+                .unwrap();
+            let mut settings = MusicBotSettings::from_config(&Config::for_tests());
+            settings.play_prefix = "!b v".to_string();
+            store.save_settings(&settings).await.unwrap();
+            store
+                .push_recent_play(PlayedSongRecord {
+                    bvid: "BV1xx411c7mD".to_string(),
+                    title: "稻香".to_string(),
+                    author: "音乐私藏馆".to_string(),
+                    mid: 12345,
+                    duration: "03:43".to_string(),
+                    requested_by: "Alice".to_string(),
+                    played_at_cst: "2026-12-10 12:00:00".to_string(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let reopened = FileMusicStore::open(path).await.unwrap();
+        let ups = reopened.list_preferred_ups().await.unwrap().unwrap();
+        assert_eq!(ups.len(), 1);
+        assert_eq!(ups[0].label, "音乐私藏馆");
+        let settings = reopened.get_settings().await.unwrap().unwrap();
+        assert_eq!(settings.play_prefix, "!b v");
+        let recent = reopened.list_recent_plays().await.unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].bvid, "BV1xx411c7mD");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

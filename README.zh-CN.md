@@ -8,8 +8,86 @@
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg?logo=rust)](Cargo.toml)
 [![Docker](https://img.shields.io/badge/Docker-linux%2Famd64-2496ED.svg?logo=docker)](Dockerfile)
 [![Build and Deploy](https://github.com/saikewei/ts-voice-agent/actions/workflows/deploy.yml/badge.svg)](.github/workflows/deploy.yml)
+[![Release](https://github.com/saikewei/ts-voice-agent/actions/workflows/release.yml/badge.svg)](.github/workflows/release.yml)
 
-使用 Rust 编写的超低内存常驻 **TeamSpeak 3** 语音 AI 助手。专为低功耗 x86 主机（如 Intel Celeron N5105 NAS）7x24 小时运行而设计，在 `256m` Docker 内存上限内稳定运行（目标 RSS 80-130 MB）；Opus 编解码、离线唤醒词检测、VAD 断句、重采样与流式 TTS 播报全部进程内完成，无需 Python、.NET 或 `ffmpeg` 子进程。
+使用 Rust 编写的超低内存常驻 **TeamSpeak 3** 语音 AI 助手。专为低功耗 x86 主机（如 Intel Celeron N5105 NAS）7x24 小时运行而设计，在 `256m` Docker 内存上限内稳定运行（目标 RSS 80-130 MB）；默认**零外部数据库依赖**（本地原子 JSON 持久化 + 内置约 5.5 MB ONNX 模型），Opus 编解码、离线唤醒词检测、VAD 断句、重采样与流式 TTS 播报全部进程内完成，无需 Python、.NET 或 `ffmpeg` 子进程。
+
+---
+
+## 快速开始（零外部依赖，开箱即用）
+
+### 准备工作：获取阿里云百炼 DashScope API Key
+
+启动前请前往 [阿里云百炼控制台](https://bailian.console.aliyun.com/) 开通并获取一个 **DashScope API Key**（形如 `sk-...`），项目对话使用 `qwen3.8-omni-flash`，流式语音合成与声音复刻使用 `cosyvoice-v2` / `cosyvoice-v3-flash`。
+
+### 方式一：一键交互安装脚本（推荐）
+
+自动识别/选择 **Docker Compose** 或 **Linux `x86_64` 裸装**（支持自动生成 `systemd` 服务），交互写入 `.env` 后直接启动：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/saikewei/ts-voice-agent/main/scripts/install.sh | sh
+```
+
+### 方式二：单条 `docker run` 直接启动
+
+官方 `linux/amd64` 镜像已内置裁剪后的量化 KWS + Silero VAD 模型（`/app/models`）、静态链接 `libopus`，并将数据自动持久化到 `/app/data` 本地 JSON 文件，无需额外挂载模型或启动 Redis：
+
+```sh
+docker run -d --name ts-voice-agent --restart unless-stopped \
+  -p 127.0.0.1:8095:8095 \
+  -v ts-voice-data:/app/data \
+  -e TS_SERVER_ADDRESS="your-ts3.example.com:9987" \
+  -e DASHSCOPE_API_KEY="sk-your-dashscope-key" \
+  ghcr.io/saikewei/ts-voice-agent:latest
+```
+
+### 方式三：Docker Compose 部署
+
+1. 下载 [docker-compose.yml](docker-compose.yml) 与 [.env.example](.env.example)：
+
+   ```sh
+   mkdir -p ts-voice-agent && cd ts-voice-agent
+   curl -fsSL https://raw.githubusercontent.com/saikewei/ts-voice-agent/main/docker-compose.yml -o docker-compose.yml
+   curl -fsSL https://raw.githubusercontent.com/saikewei/ts-voice-agent/main/.env.example -o .env
+   ```
+
+2. 编辑 `.env`（只需必填 `TS_SERVER_ADDRESS` 与 `DASHSCOPE_API_KEY`；留空 `REDIS_HOST` 时 `TS_STORE_BACKEND=auto` 会自动使用本地 JSON 持久化）。
+
+3. 准备可写的数据目录 `./data`（容器以非 root UID `10001` 运行）：
+
+   ```sh
+   mkdir -p data && sudo chown -R 10001:10001 data
+   # 无 sudo 权限可执行：chmod 777 data
+   docker compose up -d
+   docker compose logs -f ts-voice-agent
+   ```
+
+> **NAS + Redis 生产环境叠加**：若需对接 NAS 上的 Redis Stack 与外部模型目录，请叠加 [docker-compose.nas.yml](docker-compose.nas.yml)：
+> `docker compose -f docker-compose.yml -f docker-compose.nas.yml up -d`
+
+### 方式四：Linux `x86_64` 裸装绿色压缩包
+
+从 [GitHub Releases](https://github.com/saikewei/ts-voice-agent/releases) 下载 `ts-voice-agent-<tag>-linux-x86_64.tar.gz`：
+
+```sh
+tar -xzf ts-voice-agent-<tag>-linux-x86_64.tar.gz
+cd ts-voice-agent-<tag>-linux-x86_64
+cp .env.example .env
+# 编辑 .env 填入 TS_SERVER_ADDRESS 与 DASHSCOPE_API_KEY
+./ts-voice-agent --smoke-test
+./ts-voice-agent
+```
+
+系统要求：Linux `x86_64`，**`glibc >= 2.35`**（Ubuntu 22.04+ / Debian 12+ / Fedora / Arch 等主流发行版默认自带 `libstdc++6` 与 `ca-certificates`），无需安装 `libopus0`、Docker、Redis、Python 或 `ffmpeg`。
+
+### Docker 与裸装方案对比
+
+| 特性 | Docker（`docker run` / Compose） | Linux `x86_64` 裸装二进制包 |
+| :--- | :--- | :--- |
+| **宿主环境要求** | Docker Engine + Compose v2 | Linux `x86_64`、`glibc >= 2.35`、`libstdc++6`、`ca-certificates` |
+| **外部数据库 / 模型** | 无（镜像内置模型 + 本地 JSON） | 无（压缩包内置 `models/` + `lib/` + 本地 JSON） |
+| **内存与安全隔离** | 内置 `256m` 内存上限、`read_only`、`cap_drop: ALL` | 宿主机原生进程（可选 `systemd` 配置 `MemoryMax=256M`） |
+| **老系统 / NAS（`glibc < 2.35`）** | 推荐（内建 `x86-64-v2` 与静态 Opus） | 若宿主 `glibc` 过旧请改用 Docker 方式 |
 
 ---
 
@@ -19,10 +97,10 @@
 - **本地离线唤醒词 + Silero VAD**：使用 `sherpa-onnx`（`wenetspeech-3.3M` Zipformer KWS 与 Silero VAD）在本地完成持续唤醒监听与静音断句，减少无效云端请求；支持 `data/keywords.txt` 热重载以及每条规则独立的 `:score` / `#threshold` 灵敏度调节，支持 TS3 Whisper 私密语音直唤及播报期间随时打断。
 - **多模态对话引擎（`qwen3.8-omni-flash`）**：通过 DashScope Responses API 发送原生 WAV 语音或文本，支持基于 `previous_response_id` 的有状态多轮会话、后台自动压缩上下文、联网搜索与工具调用。
 - **流式神经 TTS（`cosyvoice-v2` / `cosyvoice-v3-flash`）**：按句通过 CosyVoice WebSocket 流式合成语音，不仅支持按单轮动态切换模型与音色，还支持在同一次回复中通过 `<voice:音色名>` / `<voice:default>` 自由切换多角色声音，实现双人对口相声与频道小剧场。
-- **频道多用户声音复刻（`cosyvoice-v3-flash`）**：在本地内存中为近期发言的最多 8 位成员滚动保留最后 15 秒有效人声（约 3.84 MB 上限）。频道内任何成员都可通过自然语音、`#clone` 指令或 Web 控制台一键复刻自己或他人的声音，复刻音色元数据持久化存储于 Redis（离线可回退内存）。
+- **频道多用户声音复刻（`cosyvoice-v3-flash`）**：在本地内存中为近期发言的最多 8 位成员滚动保留最后 15 秒有效人声（约 3.84 MB 上限）。频道内任何成员都可通过自然语音、`#clone` 指令或 Web 控制台一键复刻自己或他人的声音，复刻音色元数据自动持久化到本地 JSON（`data/voices.json`）或可选 Redis。
 - **频道近期讨论回溯（`read_recent_channel_audio`）**：在定长内存中维护最近 60 秒非私聊频道混音时间轴（约 1.92 MB），当成员询问“我们刚刚在聊什么”或让助手评价/接续刚才的讨论时，自动压缩长静音并连同发言人时间轴回传给大模型回听。
-- **B 站语音点歌与频道音响联动**：纯 Rust 实现 B 站 WBI 签名与免登录搜索，过滤杂音切片并优先推荐高质量 MV 与用户收藏 UP 主，严格校验 BV 号防幻觉后自动向 TS3AudioBot 哔哩哔哩插件发送 `!b v <BV号>` / `!b add <BV号>` 及控制指令（`!pause`、`!play`、`!stop`、`!b next`、`!b pre`、`!b clear`），并支持屏蔽音响机器人音频以防歌声污染声音复刻与讨论缓存。
-- **定时提醒与 `#` 前缀聊天指令**：基于 Redis（`ZSET` + `HASH`）或内存的定时提醒队列，到点自动频道文字 + 语音播报；提供仅以 `#` 触发的聊天指令（避开 `!` 音乐机器人和 TS3 内置 `/` 命令），包括重启不保留的实时热改名（`#nick`）。
+- **可选 B 站语音点歌与频道音响联动（`TS_MUSIC_BOT_ENABLED`）**：独立发布版默认关闭（可在 Web 控制台热开启，适用于频道内有 TS3AudioBot 的用户）。纯 Rust 实现 B 站 WBI 签名与免登录搜索，过滤杂音切片并优先推荐高质量 MV 与用户收藏 UP 主，严格校验 BV 号防幻觉后自动发送 `!b v <BV号>` / `!b add <BV号>` 及控制指令（`!pause`、`!play`、`!stop`、`!b next`、`!b pre`、`!b clear`），并支持屏蔽音响机器人音频以防歌声污染声音复刻与讨论缓存。
+- **定时提醒与 `#` 前缀聊天指令**：基于本地 JSON（`data/reminders.json`）或可选 Redis 的定时提醒队列，到点自动频道文字 + 语音播报；提供仅以 `#` 触发的聊天指令（避开 `!` 音乐机器人和 TS3 内置 `/` 命令），包括重启不保留的实时热改名（`#nick`）。
 - **内嵌 Web 控制台（`:8095`）**：基于 Axum 的轻量单页控制台，支持可选 Bearer Token 鉴权（`TS_WEB_TOKEN`）、实时遥测面板、运行开关热切换、直接播报/模拟提问、提醒队列管理、音色复刻库、昵称与 TS3 身份 UID 弹窗及唤醒词热编辑。
 
 ---
@@ -38,46 +116,9 @@ flowchart LR
     LLM -->|"流式分句文本"| TTS["tts::cosyvoice (v2 / v3-flash)"]
     TTS -->|"48 kHz PCM"| PLAY["audio::playback (Opus 编码发送)"]
     PLAY -->|"上行音频"| TS
-    CLIENT --- STORE["reminder & voice (Redis / Memory)"]
+    CLIENT --- STORE["storage (本地 JSON / Redis / 内存)"]
     CLIENT --- WEB["web (Axum 控制台 :8095)"]
 ```
-
----
-
-## 快速部署（Docker Compose）
-
-预构建的 `linux/amd64` 镜像已锁定 `RUSTFLAGS="-C target-cpu=x86-64-v2"` 编译，可直接在 Celeron N5105 等无 AVX2 处理器上运行。
-
-1. **克隆仓库并准备 `.env`**：
-
-   ```sh
-   git clone https://github.com/saikewei/ts-voice-agent.git
-   cd ts-voice-agent
-   cp .env.example .env
-   ```
-
-   编辑 `.env`，至少填写 `TS_SERVER_ADDRESS` 与 `DASHSCOPE_API_KEY`（并按需配置 `TS_CHANNEL` / `TS_CHANNEL_ID`、`REDIS_HOST` 与 `TS_WEB_TOKEN`）。切勿将 `.env` 提交至 Git。
-
-2. **下载本地 KWS 与 Silero VAD ONNX 模型**：
-
-   ```sh
-   sh scripts/fetch-models.sh
-   ```
-
-   确认生成 `models/silero_vad.onnx` 与 `models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/`；如需自定义唤醒词，可参考 [config/keywords.example.txt](config/keywords.example.txt) 创建 `data/keywords.txt`。
-
-3. **检查 [docker-compose.yml](docker-compose.yml) 挂载路径**：
-
-   如不在 Synology/NAS 默认目录运行，请按实际环境修改 `/volume1/docker/ts-voice-agent/data` 与 `/volume1/docker/ts-voice-agent/models` 宿主机挂载路径，并按需调整 Redis 网络配置（默认 `REDIS_DB=3`）。
-
-4. **启动容器**：
-
-   ```sh
-   docker compose up -d
-   docker compose logs -f ts-voice-agent
-   ```
-
-   容器默认遵循最小权限配置：非 root UID `10001`、只读根文件系统（`read_only: true`）、`cap_drop: ALL`、`no-new-privileges:true`、`mem_limit: 256m`、内置 `--healthcheck` 探活，且 Web 控制台仅绑定宿主机回环地址 `127.0.0.1:8095`。
 
 ---
 
@@ -86,15 +127,15 @@ flowchart LR
 ### 环境依赖
 
 - **Rust** 工具链（Edition 2021）
-- 原生构建工具：`pkg-config`、`cmake`、`libopus`（Debian/Ubuntu 安装 `libopus-dev`，macOS 可通过 Homebrew 安装 `opus`）
+- 原生构建工具：`pkg-config`、`cmake`（支持 `LIBOPUS_STATIC=1 LIBOPUS_NO_PKG=1` 静态编译内置 Opus，或使用系统 `libopus-dev` / macOS Homebrew `opus`）
 - 预编译 `sherpa-onnx` **v2.0.3** 动态库（`libsherpa-onnx-c-api` 与 `libonnxruntime`），通过 `SHERPA_ONNX_LIB_DIR` 指定目录
 
 ```sh
 # 下载 ONNX 模型至 models/
 sh scripts/fetch-models.sh
 
-# 面向无 AVX2 的 Linux x86-64-v2 目标编译 release
-RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release --locked
+# 面向无 AVX2 的 Linux x86-64-v2 目标静态编译 libopus Release
+LIBOPUS_STATIC=1 LIBOPUS_NO_PKG=1 RUSTFLAGS="-C target-cpu=x86-64-v2" cargo build --release --locked
 
 # 执行离线 Opus 回环与运行库自检
 cargo run -- --smoke-test
@@ -188,13 +229,13 @@ cargo run --release -- --config config.toml
 | 类别 | 主要配置项 | 默认值与说明 |
 | :--- | :--- | :--- |
 | **TS3 连接** | `TS_SERVER_ADDRESS`, `TS_SERVER_PASSWORD`, `TS_CHANNEL`, `TS_CHANNEL_ID`, `TS_CHANNEL_PASSWORD`, `TS_NICKNAME` | 服务地址必填；`TS_NICKNAME` 限制 3-30 字符（默认 `小爱同学`） |
-| **身份与健康探针** | `TS_IDENTITY_PATH`, `TS_IDENTITY_SECURITY_LEVEL`, `TS_HEALTH_FILE`, `TS_HEALTH_MAX_AGE_SECS` | `data/identity.key`、安全等级 `8`、`/tmp/ts-voice-agent-healthy`（`30` 秒） |
+| **身份与健康探针** | `TS_DATA_DIR`, `TS_IDENTITY_PATH`, `TS_IDENTITY_SECURITY_LEVEL`, `TS_HEALTH_FILE`, `TS_HEALTH_MAX_AGE_SECS` | `data/`、`data/identity.key`、安全等级 `8`、`/tmp/ts-voice-agent-healthy`（`30` 秒） |
 | **唤醒 / KWS / VAD** | `TS_WAKE_KWS_ENABLED`, `TS_WAKE_WHISPER_ENABLED`, `TS_MODELS_DIR`, `TS_KEYWORDS_PATH`, `TS_KWS_SCORE`, `TS_KWS_THRESHOLD`, `TS_VAD_THRESHOLD`, `TS_VAD_SILENCE_MS`, `TS_MAX_RECORD_SECS` | KWS `2.0`/`0.15`，VAD `0.5`/`1200`ms 静音判停，最长单次录音 `15` 秒 |
 | **LLM 与记忆压缩** | `DASHSCOPE_API_KEY`, `DASHSCOPE_CHAT_MODEL`, `TS_LLM_ENABLE_SEARCH`, `TS_CONTEXT_WINDOW_SECS`, `TS_CONTEXT_MAX_TURNS`, `TS_CONTEXT_MAX_TOKENS` | `qwen3.8-omni-flash`、`900`s 空闲窗口、`20` 轮、`16000` tokens |
 | **TTS 与声音复刻** | `DASHSCOPE_TTS_MODEL`, `DASHSCOPE_TTS_VOICE`, `DASHSCOPE_TTS_SAMPLE_RATE`, `TS_VOICE_CLONE_ENABLED`, `TS_VOICE_CLONE_MODEL`, `DASHSCOPE_VOICE_ENROLLMENT_URL` | `cosyvoice-v2`（`longxiaochun_v2`，`48000` Hz）；复刻模型 `cosyvoice-v3-flash` |
 | **频道讨论回溯** | `TS_CHANNEL_HISTORY_ENABLED`, `TS_CHANNEL_HISTORY_SECS` | `true`、默认 `60` 秒滚动缓存（`10..=120` 秒，纯内存） |
-| **B 站搜歌与音响控制** | `TS_BILI_COOKIE`, `TS_BILI_PREFERRED_UPS`, `TS_MUSIC_BOT_PLAY_PREFIX`, `TS_MUSIC_BOT_ADD_PREFIX`, `TS_MUSIC_BOT_PAUSE_CMD`, `TS_MUSIC_BOT_RESUME_CMD`, `TS_MUSIC_BOT_STOP_CMD`, `TS_MUSIC_BOT_NEXT_CMD`, `TS_MUSIC_BOT_PREV_CMD`, `TS_MUSIC_BOT_CLEAR_CMD`, `TS_MUSIC_BOT_NICKNAME` | 默认免登录 WBI 搜歌；控制指令默认 `!b v`、`!b add`、`!pause`、`!play`、`!stop`、`!b next`、`!b pre`、`!b clear`；可选屏蔽音响昵称 |
-| **Redis / 持久化** | `TS_REMINDER_STORE`, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto`（设置 `REDIS_HOST` 时启用 Redis，否则回退内存）、DB `3`、前缀 `ts_voice_agent` |
+| **B 站搜歌与音响控制** | `TS_MUSIC_BOT_ENABLED`, `TS_BILI_COOKIE`, `TS_BILI_PREFERRED_UPS`, `TS_MUSIC_BOT_PLAY_PREFIX`, `TS_MUSIC_BOT_ADD_PREFIX`, `TS_MUSIC_BOT_PAUSE_CMD`, `TS_MUSIC_BOT_RESUME_CMD`, `TS_MUSIC_BOT_STOP_CMD`, `TS_MUSIC_BOT_NEXT_CMD`, `TS_MUSIC_BOT_PREV_CMD`, `TS_MUSIC_BOT_CLEAR_CMD`, `TS_MUSIC_BOT_NICKNAME` | 独立 Docker / Compose / 安装脚本默认 `false`（Rust 默认及 NAS 叠加保持 `true`）；控制指令默认 `!b v`、`!b add`、`!pause`、`!play`、`!stop`、`!b next`、`!b pre`、`!b clear` |
+| **持久化存储（本地 / Redis）** | `TS_STORE_BACKEND`（兼容 `TS_REMINDER_STORE`）, `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`, `REDIS_KEY_PREFIX` | `auto`（设置 `REDIS_HOST` 时启用 Redis，否则在 `TS_DATA_DIR` 下保存本地 JSON）、DB `3`、前缀 `ts_voice_agent` |
 | **Web 控制台** | `TS_WEB_ENABLED`, `TS_WEB_LISTEN`, `TS_WEB_PORT`, `TS_WEB_TOKEN` | `true`、`127.0.0.1:8095`（Docker 仅绑定回环 `8095`）、可选 Bearer 鉴权 |
 | **调试与线程控制** | `TS_ECHO_MODE`, `TS_LOG_TS_COMMANDS`, `ORT_NUM_THREADS`, `OMP_NUM_THREADS` | `false`，限制单线程 ORT/OMP（`1`） |
 
@@ -208,13 +249,18 @@ cargo run --release -- --config config.toml
 
 ---
 
-## CI/CD 与开发规范
+## CI/CD 与发行工作流
 
-向 `main` 分支推送会自动触发 [.github/workflows/deploy.yml](.github/workflows/deploy.yml)：
-1. 校验 `docker compose` 配置与部署/模型脚本语法（`scripts/deploy.sh`、`scripts/fetch-models.sh`）。
-2. 执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test --locked`。
-3. 构建 `linux/amd64` Docker 镜像，并在只读 `256m` 容器内运行 `--smoke-test` 冒烟校验。
-4. 推送至 GHCR（及可选 ACR 镜像仓库），并通过 Tailscale + SSH 自动部署到目标 NAS。
+同一条 `dev -> main` 主线同时支撑 NAS 自用部署与公开多形态发布：
+
+- **NAS 生产部署**（[.github/workflows/deploy.yml](.github/workflows/deploy.yml)，推送 `main` 时触发）：
+  1. 校验独立 [docker-compose.yml](docker-compose.yml) 与 NAS 叠加 [docker-compose.nas.yml](docker-compose.nas.yml) 配置，以及脚本语法（`scripts/deploy.sh`、`scripts/fetch-models.sh`、`scripts/install.sh`）。
+  2. 执行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test --locked`。
+  3. 构建内置模型且静态链接 Opus 的 `linux/amd64` 镜像（`x86-64-v2`），并在只读 `256m` 容器内通过 `--smoke-test` 校验。
+  4. 推送至 GHCR（及可选 ACR 镜像仓库），并通过 Tailscale + SSH 自动部署到目标 NAS。
+- **公开版本发布**（[.github/workflows/release.yml](.github/workflows/release.yml)，推送 `v*` 标签或手动触发）：
+  1. 构建并发布带版本号与 `latest` 标签的自包含 Docker 镜像至 GHCR。
+  2. 在 Ubuntu 22.04（`glibc 2.35`）环境下编译便携绿色包 `ts-voice-agent-<tag>-linux-x86_64.tar.gz`（静态 `libopus`、`patchelf` `$ORIGIN` RPATH、内置 5.5 MB ONNX 模型），并在纯净 `ubuntu:22.04` 容器中实测 `--smoke-test` 后随 `.sha256` 校验文件一起发布到 GitHub Releases。
 
 开发规范与本地自检流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

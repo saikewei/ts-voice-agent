@@ -1231,6 +1231,14 @@ fn handle_chat_command(
             ));
         }
         ChatCommand::PlaySong { query, enqueue } => {
+            if !ai.state.switches.music_bot_enabled.load(Ordering::Relaxed) {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "ℹ️ 频道 B 站音响联动当前未开启，可在 Web 控制台开启「频道 B 站音响联动」或设置 TS_MUSIC_BOT_ENABLED=true。",
+                );
+                return;
+            }
             let Some(query) = query
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1287,6 +1295,14 @@ fn handle_chat_command(
             });
         }
         ChatCommand::MusicControl { action } => {
+            if !ai.state.switches.music_bot_enabled.load(Ordering::Relaxed) {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "ℹ️ 频道 B 站音响联动当前未开启，可在 Web 控制台开启「频道 B 站音响联动」或设置 TS_MUSIC_BOT_ENABLED=true。",
+                );
+                return;
+            }
             let Some(raw) = action
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1319,6 +1335,14 @@ fn handle_chat_command(
             });
         }
         ChatCommand::BiliUp { subcommand, target } => {
+            if !ai.state.switches.music_bot_enabled.load(Ordering::Relaxed) {
+                send_reply_text(
+                    con,
+                    reply_target,
+                    "ℹ️ 频道 B 站音响联动当前未开启，可在 Web 控制台开启「频道 B 站音响联动」或设置 TS_MUSIC_BOT_ENABLED=true。",
+                );
+                return;
+            }
             let sub = subcommand
                 .as_deref()
                 .map(str::trim)
@@ -1611,6 +1635,7 @@ fn spawn_ai_turn_task(
                 .switches
                 .channel_history_enabled
                 .load(Ordering::Relaxed),
+            music_bot_enabled: ai.state.switches.music_bot_enabled.load(Ordering::Relaxed),
             history_cutoff_at,
             bot_nickname: ai.state.nickname(),
         };

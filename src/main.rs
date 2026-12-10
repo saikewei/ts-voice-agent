@@ -6,6 +6,7 @@ mod music;
 mod reminder;
 mod smoke;
 mod state;
+mod storage;
 mod ts3;
 mod tts;
 mod voice;

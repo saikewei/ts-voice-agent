@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,10 +9,11 @@ use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::time::MissedTickBehavior;
 
 use crate::config::Config;
+use crate::storage::{read_json_file, write_json_atomic};
 
 const BEIJING_OFFSET_SECS: i32 = 8 * 3_600;
 
@@ -108,33 +110,152 @@ pub trait ReminderStore: Send + Sync {
     async fn pop_due(&self, now_unix: i64) -> Result<Vec<Reminder>>;
 }
 
-/// Build the configured reminder store (`redis` or `memory` fallback).
+/// Build the configured reminder store (`redis`, `file`, or `memory`).
 pub async fn build_reminder_store(cfg: &Config) -> Result<Arc<dyn ReminderStore>> {
-    let use_redis = match cfg.reminder_store.as_str() {
-        "memory" => false,
-        "redis" => true,
-        _ => cfg.redis_host.is_some(),
-    };
+    match cfg.resolved_store_backend() {
+        "redis" => {
+            let host = cfg
+                .redis_host
+                .as_deref()
+                .context("REDIS_HOST is required for Redis reminder store")?;
+            let store = RedisReminderStore::connect(
+                host,
+                cfg.redis_port,
+                cfg.redis_password.as_deref(),
+                cfg.redis_db,
+                &cfg.redis_key_prefix,
+            )
+            .await?;
+            Ok(Arc::new(store))
+        }
+        "file" => {
+            let path = cfg.resolved_data_dir().join("reminders.json");
+            let store = FileReminderStore::open(path).await?;
+            tracing::info!(path = %store.path.display(), "using local file reminder store");
+            Ok(Arc::new(store))
+        }
+        _ => {
+            tracing::info!(
+                "using in-memory reminder store (reminders will not persist across restarts)"
+            );
+            Ok(Arc::new(MemoryReminderStore::default()))
+        }
+    }
+}
 
-    if use_redis {
-        let host = cfg
-            .redis_host
-            .as_deref()
-            .context("REDIS_HOST is required for Redis reminder store")?;
-        let store = RedisReminderStore::connect(
-            host,
-            cfg.redis_port,
-            cfg.redis_password.as_deref(),
-            cfg.redis_db,
-            &cfg.redis_key_prefix,
-        )
-        .await?;
-        Ok(Arc::new(store))
-    } else {
-        tracing::info!(
-            "using in-memory reminder store (reminders will not persist across restarts)"
-        );
-        Ok(Arc::new(MemoryReminderStore::default()))
+/// Local JSON file-backed reminder store for zero-dependency standalone setups.
+pub struct FileReminderStore {
+    path: PathBuf,
+    inner: AsyncMutex<MemoryInner>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct FileReminderSnapshot {
+    next_id: u64,
+    items: Vec<Reminder>,
+}
+
+impl FileReminderStore {
+    pub async fn open(path: PathBuf) -> Result<Self> {
+        let snapshot: FileReminderSnapshot = read_json_file(&path).await?.unwrap_or_default();
+        let mut items = BTreeMap::new();
+        let mut max_id = snapshot.next_id;
+        for item in snapshot.items {
+            max_id = max_id.max(item.id);
+            items.insert(item.id, item);
+        }
+        Ok(Self {
+            path,
+            inner: AsyncMutex::new(MemoryInner {
+                next_id: max_id,
+                items,
+            }),
+        })
+    }
+
+    fn snapshot_from(state: &MemoryInner) -> FileReminderSnapshot {
+        FileReminderSnapshot {
+            next_id: state.next_id,
+            items: state.items.values().cloned().collect(),
+        }
+    }
+}
+
+#[async_trait]
+impl ReminderStore for FileReminderStore {
+    fn backend_name(&self) -> &'static str {
+        "file"
+    }
+
+    async fn create(&self, creator: &str, content: &str, due_at_unix: i64) -> Result<Reminder> {
+        let mut guard = self.inner.lock().await;
+        let next_id = guard.next_id + 1;
+        let reminder = Reminder {
+            id: next_id,
+            creator: creator.to_string(),
+            content: content.to_string(),
+            due_at_unix,
+            due_at_cst: format_cst(due_at_unix),
+            created_at_unix: Utc::now().timestamp(),
+        };
+        let mut next_state = MemoryInner {
+            next_id,
+            items: guard.items.clone(),
+        };
+        next_state.items.insert(next_id, reminder.clone());
+        write_json_atomic(&self.path, &Self::snapshot_from(&next_state)).await?;
+        *guard = next_state;
+        Ok(reminder)
+    }
+
+    async fn list_pending(&self) -> Result<Vec<Reminder>> {
+        let guard = self.inner.lock().await;
+        let mut list: Vec<Reminder> = guard.items.values().cloned().collect();
+        list.sort_by_key(|r| (r.due_at_unix, r.id));
+        Ok(list)
+    }
+
+    async fn cancel(&self, id: u64) -> Result<bool> {
+        let mut guard = self.inner.lock().await;
+        if !guard.items.contains_key(&id) {
+            return Ok(false);
+        }
+        let mut next_state = MemoryInner {
+            next_id: guard.next_id,
+            items: guard.items.clone(),
+        };
+        next_state.items.remove(&id);
+        write_json_atomic(&self.path, &Self::snapshot_from(&next_state)).await?;
+        *guard = next_state;
+        Ok(true)
+    }
+
+    async fn pop_due(&self, now_unix: i64) -> Result<Vec<Reminder>> {
+        let mut guard = self.inner.lock().await;
+        let due_ids: Vec<u64> = guard
+            .items
+            .iter()
+            .filter(|(_, item)| item.due_at_unix <= now_unix)
+            .map(|(&id, _)| id)
+            .collect();
+        if due_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut next_state = MemoryInner {
+            next_id: guard.next_id,
+            items: guard.items.clone(),
+        };
+        let mut popped = Vec::with_capacity(due_ids.len());
+        for id in due_ids {
+            if let Some(item) = next_state.items.remove(&id) {
+                popped.push(item);
+            }
+        }
+        popped.sort_by_key(|r| (r.due_at_unix, r.id));
+        write_json_atomic(&self.path, &Self::snapshot_from(&next_state)).await?;
+        *guard = next_state;
+        Ok(popped)
     }
 }
 
@@ -415,6 +536,47 @@ mod tests {
         assert!(store.cancel(r2.id).await.unwrap());
         assert!(!store.cancel(r2.id).await.unwrap());
         assert!(store.list_pending().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn file_store_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts_voice_rem_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = dir.join("reminders.json");
+
+        {
+            let store = FileReminderStore::open(path.clone()).await.unwrap();
+            assert_eq!(store.backend_name(), "file");
+            let r1 = store.create("Alice", "喝水", 1_700_000_100).await.unwrap();
+            let r2 = store.create("Bob", "开会", 1_700_000_200).await.unwrap();
+            assert_eq!(r1.id, 1);
+            assert_eq!(r2.id, 2);
+        }
+
+        let reopened = FileReminderStore::open(path.clone()).await.unwrap();
+        let pending = reopened.list_pending().await.unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].content, "喝水");
+
+        let due = reopened.pop_due(1_700_000_150).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, 1);
+
+        let r3 = reopened
+            .create("Carol", "跑步", 1_700_000_300)
+            .await
+            .unwrap();
+        assert_eq!(r3.id, 3);
+
+        let reopened2 = FileReminderStore::open(path).await.unwrap();
+        let pending2 = reopened2.list_pending().await.unwrap();
+        assert_eq!(pending2.len(), 2);
+        assert_eq!(pending2[0].id, 2);
+        assert_eq!(pending2[1].id, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

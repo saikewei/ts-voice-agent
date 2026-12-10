@@ -6,6 +6,7 @@ server_address = "127.0.0.1:9987"
 # channel_id = 1
 nickname = "小爱同学"
 
+data_dir = "data"
 identity_path = "data/identity.key"
 identity_security_level = 8
 
@@ -52,6 +53,7 @@ dashscope_voice_enrollment_url = "https://dashscope.aliyuncs.com/api/v1/services
 channel_history_enabled = true
 channel_history_secs = 60
 
+music_bot_enabled = false
 bili_preferred_ups = []
 music_bot_play_prefix = "!b v"
 music_bot_add_prefix = "!b add"
@@ -63,7 +65,7 @@ music_bot_prev_cmd = "!b pre"
 music_bot_clear_cmd = "!b clear"
 # music_bot_nickname = "音响"
 
-reminder_store = "auto"
+store_backend = "auto"
 redis_port = 6379
 redis_db = 3
 redis_key_prefix = "ts_voice_agent"

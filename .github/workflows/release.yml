@@ -1,0 +1,274 @@
+name: Public Release (Docker & Linux x86_64)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: ts-voice-agent-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  GHCR_PREFIX: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate Compose & Shell Scripts
+        run: |
+          set -eu
+          docker compose --env-file /dev/null config --quiet
+          docker compose --env-file /dev/null -f docker-compose.yml -f docker-compose.nas.yml config --quiet
+          sh -n scripts/deploy.sh
+          sh -n scripts/fetch-models.sh
+          sh -n scripts/install.sh
+
+      - name: Install native build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config cmake bzip2
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install prebuilt sherpa-onnx shared libraries
+        run: |
+          set -eu
+          SHERPA_ONNX_VERSION=2.0.3
+          mkdir -p /tmp/sherpa-onnx
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/sherpa-onnx-v${SHERPA_ONNX_VERSION}-linux-x64-shared-lib.tar.bz2" \
+            -o /tmp/sherpa-onnx.tar.bz2
+          tar -xjf /tmp/sherpa-onnx.tar.bz2 --strip-components=1 -C /tmp/sherpa-onnx
+          rm -f /tmp/sherpa-onnx.tar.bz2
+          echo "SHERPA_ONNX_LIB_DIR=/tmp/sherpa-onnx/lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=/tmp/sherpa-onnx/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "LIBOPUS_STATIC=1" >> "$GITHUB_ENV"
+          echo "LIBOPUS_NO_PKG=1" >> "$GITHUB_ENV"
+
+      - name: Format, lint, and unit tests
+        run: |
+          set -eu
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+  docker-release:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tags
+        id: meta
+        run: |
+          set -eu
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          CLEAN_VER="${TAG#v}"
+          TAGS="${GHCR_PREFIX}/ts-voice-agent:latest,${GHCR_PREFIX}/ts-voice-agent:${TAG}"
+          if [ "$CLEAN_VER" != "$TAG" ] && [ -n "$CLEAN_VER" ]; then
+            TAGS="${TAGS},${GHCR_PREFIX}/ts-voice-agent:${CLEAN_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "clean_ver=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
+
+      - name: Test self-contained Docker image
+        timeout-minutes: 5
+        run: |
+          set -eu
+          IMAGE="${GHCR_PREFIX}/ts-voice-agent:${{ steps.meta.outputs.tag }}"
+          docker run --rm --network none --entrypoint sh "$IMAGE" -c '
+            set -eu
+            [ "$(id -u)" = "10001" ]
+            test -x /app/ts-voice-agent
+            test -s /app/models/silero_vad.onnx
+            test -s /app/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt
+            ! ldd /app/ts-voice-agent | grep -q "libopus"
+            ! ldd /app/ts-voice-agent /usr/local/lib/libsherpa-onnx-c-api.so /usr/local/lib/libonnxruntime.so | grep -q "not found"
+          '
+          docker run --rm --network none --read-only --tmpfs /tmp:size=32m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --memory 256m --cpus 2 \
+            "$IMAGE" --smoke-test
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push public GHCR image tags
+        run: |
+          set -eu
+          TAG="${{ steps.meta.outputs.tag }}"
+          CLEAN_VER="${{ steps.meta.outputs.clean_ver }}"
+          docker push "${GHCR_PREFIX}/ts-voice-agent:${TAG}"
+          docker push "${GHCR_PREFIX}/ts-voice-agent:latest"
+          if [ "$CLEAN_VER" != "$TAG" ] && [ -n "$CLEAN_VER" ]; then
+            docker push "${GHCR_PREFIX}/ts-voice-agent:${CLEAN_VER}"
+          fi
+
+  binary-linux-x86_64:
+    needs: test
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -eu
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "bundle=ts-voice-agent-${TAG}-linux-x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Install native build dependencies
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config patchelf bzip2
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build portable Linux x86_64 tarball (glibc 2.35)
+        env:
+          BUNDLE_NAME: ${{ steps.meta.outputs.bundle }}
+          SHERPA_ONNX_VERSION: "2.0.3"
+          RUSTFLAGS: "-C target-cpu=x86-64-v2"
+          LIBOPUS_STATIC: "1"
+          LIBOPUS_NO_PKG: "1"
+        run: |
+          set -eu
+          mkdir -p /tmp/sherpa-onnx
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_ONNX_VERSION}/sherpa-onnx-v${SHERPA_ONNX_VERSION}-linux-x64-shared-lib.tar.bz2" \
+            -o /tmp/sherpa-onnx.tar.bz2
+          tar -xjf /tmp/sherpa-onnx.tar.bz2 --strip-components=1 -C /tmp/sherpa-onnx
+          rm -f /tmp/sherpa-onnx.tar.bz2
+
+          export SHERPA_ONNX_LIB_DIR=/tmp/sherpa-onnx/lib
+          cargo build --release --locked
+
+          STAGE="/tmp/${BUNDLE_NAME}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/lib" "$STAGE/models" "$STAGE/data"
+
+          cp target/release/ts-voice-agent "$STAGE/ts-voice-agent"
+          cp -a /tmp/sherpa-onnx/lib/lib*.so* "$STAGE/lib/"
+          patchelf --set-rpath '$ORIGIN:$ORIGIN/lib' "$STAGE/ts-voice-agent"
+          for so in "$STAGE"/lib/*.so*; do
+            if [ -f "$so" ] && [ ! -L "$so" ]; then
+              patchelf --set-rpath '$ORIGIN' "$so"
+            fi
+          done
+          chmod 0755 "$STAGE/ts-voice-agent"
+
+          KWS_NAME="sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
+          mkdir -p /tmp/raw-models "$STAGE/models/${KWS_NAME}"
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${KWS_NAME}.tar.bz2" \
+            -o /tmp/kws.tar.bz2
+          tar -xjf /tmp/kws.tar.bz2 -C /tmp/raw-models
+          curl -fL --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
+            -o "$STAGE/models/silero_vad.onnx"
+          cp "/tmp/raw-models/${KWS_NAME}/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$STAGE/models/${KWS_NAME}/"
+          cp "/tmp/raw-models/${KWS_NAME}/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$STAGE/models/${KWS_NAME}/"
+          cp "/tmp/raw-models/${KWS_NAME}/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$STAGE/models/${KWS_NAME}/"
+          cp "/tmp/raw-models/${KWS_NAME}/tokens.txt" "$STAGE/models/${KWS_NAME}/"
+
+          cp .env.example config.example.toml README.md README.zh-CN.md LICENSE "$STAGE/"
+          mkdir -p "$PWD/dist"
+          tar --owner=0 --group=0 --numeric-owner -C /tmp -czf "$PWD/dist/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
+          (cd "$PWD/dist" && sha256sum "${BUNDLE_NAME}.tar.gz" > "${BUNDLE_NAME}.tar.gz.sha256")
+
+      - name: Verify green binary bundle inside clean Ubuntu 22.04
+        env:
+          BUNDLE_NAME: ${{ steps.meta.outputs.bundle }}
+        run: |
+          set -eu
+          docker run --rm --network none \
+            -v "$PWD/dist:/dist:ro" \
+            -e BUNDLE_NAME \
+            ubuntu:22.04 bash -eu -c '
+              mkdir -p /tmp/verify
+              tar -xzf "/dist/${BUNDLE_NAME}.tar.gz" -C /tmp/verify
+              cd "/tmp/verify/${BUNDLE_NAME}"
+              ! ldd ./ts-voice-agent | grep -q "libopus"
+              ! ldd ./ts-voice-agent ./lib/libsherpa-onnx-c-api.so ./lib/libonnxruntime.so | grep -q "not found"
+              TS_MODELS_DIR=./models ./ts-voice-agent --smoke-test
+            '
+
+      - name: Upload Linux x86_64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.bundle }}
+          path: |
+            dist/${{ steps.meta.outputs.bundle }}.tar.gz
+            dist/${{ steps.meta.outputs.bundle }}.tar.gz.sha256
+
+  publish-github-release:
+    needs: [docker-release, binary-linux-x86_64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.sha256

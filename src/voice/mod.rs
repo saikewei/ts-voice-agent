@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,12 +11,14 @@ use redis::{AsyncCommands, ConnectionAddr, IntoConnectionInfo, RedisConnectionIn
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::audio::wav::pcm16_to_wav_data_uri;
 use crate::audio::DECODE_SAMPLE_RATE;
 use crate::config::Config;
 use crate::reminder::format_cst;
 use crate::state::{ChannelClientInfo, RuntimeSwitches};
+use crate::storage::{read_json_file, write_json_atomic};
 use crate::tts::TtsVoiceOverride;
 
 /// Maximum per-speaker rolling audio buffer duration in seconds (16 kHz * 15s * 2B = 480 KB).
@@ -275,33 +278,136 @@ pub trait VoiceStore: Send + Sync {
     async fn set_active(&self, alias: Option<&str>) -> Result<()>;
 }
 
-/// Build the configured cloned voice metadata store (`redis` or `memory` fallback).
+/// Build the configured cloned voice metadata store (`redis`, `file`, or `memory`).
 pub async fn build_voice_store(cfg: &Config) -> Result<Arc<dyn VoiceStore>> {
-    let use_redis = match cfg.reminder_store.as_str() {
-        "memory" => false,
-        "redis" => true,
-        _ => cfg.redis_host.is_some(),
-    };
+    match cfg.resolved_store_backend() {
+        "redis" => {
+            let host = cfg
+                .redis_host
+                .as_deref()
+                .context("REDIS_HOST is required for Redis voice store")?;
+            let store = RedisVoiceStore::connect(
+                host,
+                cfg.redis_port,
+                cfg.redis_password.as_deref(),
+                cfg.redis_db,
+                &cfg.redis_key_prefix,
+            )
+            .await?;
+            Ok(Arc::new(store))
+        }
+        "file" => {
+            let path = cfg.resolved_data_dir().join("voices.json");
+            let store = FileVoiceStore::open(path).await?;
+            tracing::info!(path = %store.path.display(), "using local file voice store");
+            Ok(Arc::new(store))
+        }
+        _ => {
+            tracing::info!(
+                "using in-memory voice store (cloned voices will not persist across restarts)"
+            );
+            Ok(Arc::new(MemoryVoiceStore::default()))
+        }
+    }
+}
 
-    if use_redis {
-        let host = cfg
-            .redis_host
-            .as_deref()
-            .context("REDIS_HOST is required for Redis voice store")?;
-        let store = RedisVoiceStore::connect(
-            host,
-            cfg.redis_port,
-            cfg.redis_password.as_deref(),
-            cfg.redis_db,
-            &cfg.redis_key_prefix,
-        )
-        .await?;
-        Ok(Arc::new(store))
-    } else {
-        tracing::info!(
-            "using in-memory voice store (cloned voices will not persist across restarts)"
-        );
-        Ok(Arc::new(MemoryVoiceStore::default()))
+/// Local JSON file-backed cloned voice store.
+pub struct FileVoiceStore {
+    path: PathBuf,
+    inner: AsyncMutex<MemoryVoiceInner>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct FileVoiceSnapshot {
+    items: Vec<ClonedVoice>,
+    active: Option<String>,
+}
+
+impl FileVoiceStore {
+    pub async fn open(path: PathBuf) -> Result<Self> {
+        let snapshot: FileVoiceSnapshot = read_json_file(&path).await?.unwrap_or_default();
+        let mut items = HashMap::new();
+        for voice in snapshot.items {
+            items.insert(voice.alias.clone(), voice);
+        }
+        Ok(Self {
+            path,
+            inner: AsyncMutex::new(MemoryVoiceInner {
+                items,
+                active: snapshot.active,
+            }),
+        })
+    }
+
+    fn snapshot_from(state: &MemoryVoiceInner) -> FileVoiceSnapshot {
+        let mut items: Vec<ClonedVoice> = state.items.values().cloned().collect();
+        items.sort_by(|a, b| a.alias.cmp(&b.alias));
+        FileVoiceSnapshot {
+            items,
+            active: state.active.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl VoiceStore for FileVoiceStore {
+    fn backend_name(&self) -> &'static str {
+        "file"
+    }
+
+    async fn upsert(&self, voice: ClonedVoice) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        let mut next_state = guard.clone();
+        next_state.items.insert(voice.alias.clone(), voice);
+        write_json_atomic(&self.path, &Self::snapshot_from(&next_state)).await?;
+        *guard = next_state;
+        Ok(())
+    }
+
+    async fn get(&self, alias: &str) -> Result<Option<ClonedVoice>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.items.get(alias).cloned())
+    }
+
+    async fn list(&self) -> Result<Vec<ClonedVoice>> {
+        let guard = self.inner.lock().await;
+        let mut list: Vec<ClonedVoice> = guard.items.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.created_at_unix
+                .cmp(&a.created_at_unix)
+                .then_with(|| a.alias.cmp(&b.alias))
+        });
+        Ok(list)
+    }
+
+    async fn delete(&self, alias: &str) -> Result<Option<ClonedVoice>> {
+        let mut guard = self.inner.lock().await;
+        let mut next_state = guard.clone();
+        let removed = next_state.items.remove(alias);
+        if removed.is_none() && next_state.active.as_deref() != Some(alias) {
+            return Ok(None);
+        }
+        if next_state.active.as_deref() == Some(alias) {
+            next_state.active = None;
+        }
+        write_json_atomic(&self.path, &Self::snapshot_from(&next_state)).await?;
+        *guard = next_state;
+        Ok(removed)
+    }
+
+    async fn get_active(&self) -> Result<Option<String>> {
+        let guard = self.inner.lock().await;
+        Ok(guard.active.clone())
+    }
+
+    async fn set_active(&self, alias: Option<&str>) -> Result<()> {
+        let mut guard = self.inner.lock().await;
+        let mut next_state = guard.clone();
+        next_state.active = alias.map(ToString::to_string);
+        write_json_atomic(&self.path, &Self::snapshot_from(&next_state)).await?;
+        *guard = next_state;
+        Ok(())
     }
 }
 
@@ -310,7 +416,7 @@ pub struct MemoryVoiceStore {
     inner: Mutex<MemoryVoiceInner>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct MemoryVoiceInner {
     items: HashMap<String, ClonedVoice>,
     active: Option<String>,
@@ -1227,5 +1333,51 @@ mod tests {
         let p2 = sanitize_prefix("老王");
         assert!(p2.starts_with('v'));
         assert!(p2.len() <= 10 && p2.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
+
+    #[tokio::test]
+    async fn file_voice_store_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "ts_voice_voice_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = dir.join("voices.json");
+
+        {
+            let store = FileVoiceStore::open(path.clone()).await.unwrap();
+            assert_eq!(store.backend_name(), "file");
+            store
+                .upsert(ClonedVoice {
+                    alias: "张三".to_string(),
+                    voice_id: "cosyvoice-v3-flash-zs-1".to_string(),
+                    target_model: "cosyvoice-v3-flash".to_string(),
+                    source_nickname: "ZhangSan".to_string(),
+                    created_by: "Tester".to_string(),
+                    created_at_unix: 1_700_000_000,
+                    created_at_cst: "2023-11-15 06:13:20".to_string(),
+                })
+                .await
+                .unwrap();
+            store.set_active(Some("张三")).await.unwrap();
+        }
+
+        let reopened = FileVoiceStore::open(path.clone()).await.unwrap();
+        assert_eq!(
+            reopened.get_active().await.unwrap().as_deref(),
+            Some("张三")
+        );
+        let voices = reopened.list().await.unwrap();
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].voice_id, "cosyvoice-v3-flash-zs-1");
+
+        let deleted = reopened.delete("张三").await.unwrap();
+        assert!(deleted.is_some());
+        assert_eq!(reopened.get_active().await.unwrap(), None);
+
+        let reopened2 = FileVoiceStore::open(path).await.unwrap();
+        assert!(reopened2.list().await.unwrap().is_empty());
+        assert_eq!(reopened2.get_active().await.unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

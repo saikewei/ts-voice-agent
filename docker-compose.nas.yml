@@ -1,0 +1,16 @@
+# NAS production overlay (applied alongside docker-compose.yml by scripts/deploy.sh).
+# Preserves external Redis Stack integration, external models mount, and music bot enabled.
+services:
+  ts-voice-agent:
+    volumes:
+      - ${TS_HOST_MODELS_DIR:-/volume1/docker/ts-voice-agent/models}:/app/models:ro
+    environment:
+      TS_MUSIC_BOT_ENABLED: ${TS_MUSIC_BOT_ENABLED:-true}
+      REDIS_HOST: ${REDIS_HOST:-redis_redis-stack-1}
+    networks:
+      - default
+
+networks:
+  default:
+    name: postgres-main_default
+    external: true

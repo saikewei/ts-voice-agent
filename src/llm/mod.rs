@@ -37,6 +37,7 @@ pub struct TurnMetadata {
     pub bot_nickname: String,
     pub enable_search: bool,
     pub channel_history_enabled: bool,
+    pub music_bot_enabled: bool,
     pub history_cutoff_at: Option<Instant>,
 }
 
@@ -509,10 +510,20 @@ impl LlmClient {
             };
 
         // Keep instructions prefix stable across turns so DashScope Session Cache hits consistently.
+        let music_cap = if meta.music_bot_enabled {
+            "B站搜歌点歌/音响控制或"
+        } else {
+            ""
+        };
+        let music_rule = if meta.music_bot_enabled {
+            "当用户想点歌或放歌（如“放一首周杰伦的晴天”“搜某某UP主的MV”）时，必须先调用 search_bilibili_music 检索，优先挑选 preferred_up 为 true 或干净高分 MV 候选，再调用 play_bilibili_video 传入搜索结果中的精确 bvid 发送给频道音响机器人（若用户说“加进队列/下一首再放/排进歌单”，则传 enqueue=true；严禁凭记忆编造 BV 号；若用户紧接着说“换一个版本 / 放第二个”，直接从刚才搜到的候选中选另一个 bvid 调用 play_bilibili_video）；点播成功后只需一句话极简确认以免盖过前奏；当用户要求控制频道音响机器人（暂停音乐、继续播放、停止放歌、切歌/下一首、上一首、清空歌单）时，必须调用 control_music_bot；当用户想收藏/移除/查看优先推荐的 MV UP 主时，调用 manage_preferred_music_up；"
+        } else {
+            ""
+        };
         let mut instructions = format!(
             "你是语音频道里的语音AI助手“{}”。\n\
              严格遵守：\n\
-             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻、频道最近录音、B站搜歌点歌/音响控制或实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；当用户询问或提及频道里刚才聊的内容（如“我们刚刚在聊什么”“刚才谁说了什么”“你怎么看刚才的讨论”“接着刚才的话题聊聊”等需要了解近期频道对话的场景）时，必须调用 read_recent_channel_audio 工具听取近期录音后再回答；当用户想点歌或放歌（如“放一首周杰伦的晴天”“搜某某UP主的MV”）时，必须先调用 search_bilibili_music 检索，优先挑选 preferred_up 为 true 或干净高分 MV 候选，再调用 play_bilibili_video 传入搜索结果中的精确 bvid 发送给频道音响机器人（若用户说“加进队列/下一首再放/排进歌单”，则传 enqueue=true；严禁凭记忆编造 BV 号；若用户紧接着说“换一个版本 / 放第二个”，直接从刚才搜到的候选中选另一个 bvid 调用 play_bilibili_video）；点播成功后只需一句话极简确认以免盖过前奏；当用户要求控制频道音响机器人（暂停音乐、继续播放、停止放歌、切歌/下一首、上一首、清空歌单）时，必须调用 control_music_bot；当用户想收藏/移除/查看优先推荐的 MV UP 主时，调用 manage_preferred_music_up；严禁未调用工具就口头假装操作成功或凭空猜测大家聊过什么；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
+             1. 你本身没有内置闹钟、提醒存储、音色切换/复刻、频道最近录音、{music_cap}实时信息能力。只要用户要求设置、查询或取消提醒，必须调用 create_reminder / list_reminders / cancel_reminder 工具；只要用户要求复刻声音、查看已有音色、永久切换默认音色（包括切回默认原声）或删除音色，必须调用 clone_voice / list_voices / switch_voice / delete_voice 工具（复刻说话人自己的声音可传 target_speaker=\"self\" 或省略）；当用户询问或提及频道里刚才聊的内容（如“我们刚刚在聊什么”“刚才谁说了什么”“你怎么看刚才的讨论”“接着刚才的话题聊聊”等需要了解近期频道对话的场景）时，必须调用 read_recent_channel_audio 工具听取近期录音后再回答；{music_rule}严禁未调用工具就口头假装操作成功或凭空猜测大家聊过什么；涉及天气、新闻、股价、赛事、最新动态等实时信息时请使用联网搜索；当且仅当用户明确要求忘记之前聊的、清空上下文或开启新话题时，调用 clear_conversation 工具。\n\
              2. 单轮临时用某个音色说话与自由多音色切换：日常普通问答不要输出任何 <voice:...> 标签，保持 1 到 3 句简洁口语；当用户要求仅在本轮用某人声音说话（如“用张三的声音夸我一句”），或要求表演双人对口相声、频道小剧场、多角色演绎、旁白加角色模仿时，不要调用工具，直接在口语台词前插入 <voice:音色名>（如 <voice:张三>你这把操作有点下饭。<voice:李四>那必须的！<voice:default>我来当裁判）。标签内必须填“可用音色”里的精确名字（不要写 [来自...]）或 default，且 > 后不要加冒号，一般 1 到 8 句对白即可。\n\
              3. 最终回复将直接送入TTS朗读，必须纯口语、简短精炼，除 <voice:...> 和末尾 <memo>...</memo> 标签外，禁止输出Markdown、星号、项目符号、代码块或URL链接。\n\
              4. 在最终回复末尾可附带极简标签 <memo>用户问了什么</memo>（例如 <memo>问明天北京天气</memo>），该标签不会朗读，仅用于日志展示。",
@@ -552,7 +563,11 @@ impl LlmClient {
             }),
         };
 
-        let tools = build_responses_tools(meta.enable_search, self.channel_history.max_secs());
+        let tools = build_responses_tools(
+            meta.enable_search,
+            meta.music_bot_enabled,
+            self.channel_history.max_secs(),
+        );
         let mut current_prev_id = session.previous_response_id;
         let mut current_input = vec![user_item];
         let mut tools_used = Vec::new();
@@ -696,16 +711,28 @@ impl LlmClient {
                     "search_bilibili_music"
                     | "play_bilibili_video"
                     | "control_music_bot"
-                    | "manage_preferred_music_up" => (
-                        execute_music_tool(
-                            &self.music_manager,
-                            &meta.speaker,
-                            &fc.name,
-                            &fc.arguments,
-                        )
-                        .await,
-                        None,
-                    ),
+                    | "manage_preferred_music_up" => {
+                        if !meta.music_bot_enabled {
+                            (
+                                json!({
+                                    "error": "频道 B 站音响联动当前未开启，可在 Web 控制台开启或设置 TS_MUSIC_BOT_ENABLED=true"
+                                })
+                                .to_string(),
+                                None,
+                            )
+                        } else {
+                            (
+                                execute_music_tool(
+                                    &self.music_manager,
+                                    &meta.speaker,
+                                    &fc.name,
+                                    &fc.arguments,
+                                )
+                                .await,
+                                None,
+                            )
+                        }
+                    }
                     _ => (
                         execute_voice_tool(&self.voice_manager, &meta, &fc.name, &fc.arguments)
                             .await,
@@ -1140,8 +1167,12 @@ struct FunctionCallItem {
     arguments: String,
 }
 
-fn build_responses_tools(include_web_search: bool, max_history_secs: u64) -> Value {
-    let mut tools = Vec::with_capacity(10);
+fn build_responses_tools(
+    include_web_search: bool,
+    include_music_bot: bool,
+    max_history_secs: u64,
+) -> Value {
+    let mut tools = Vec::with_capacity(14);
     if include_web_search {
         tools.push(json!({ "type": "web_search" }));
     }
@@ -1274,96 +1305,98 @@ fn build_responses_tools(include_web_search: bool, max_history_secs: u64) -> Val
             }
         }
     }));
-    tools.push(json!({
-        "type": "function",
-        "name": "search_bilibili_music",
-        "description": "在B站检索音乐MV或歌曲视频，自动过滤过短切片和杂音并按用户收藏的MV UP主及MV分区加权排序，返回前5个带有真实bvid的候选结果。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "歌曲搜索词，建议包含歌手与歌名（如“周杰伦 晴天”或“陈奕迅 富士山下”）"
+    if include_music_bot {
+        tools.push(json!({
+            "type": "function",
+            "name": "search_bilibili_music",
+            "description": "在B站检索音乐MV或歌曲视频，自动过滤过短切片和杂音并按用户收藏的MV UP主及MV分区加权排序，返回前5个带有真实bvid的候选结果。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "歌曲搜索词，建议包含歌手与歌名（如“周杰伦 晴天”或“陈奕迅 富士山下”）"
+                    },
+                    "prefer_mv": {
+                        "type": "boolean",
+                        "description": "是否优先搜索官方MV/音乐区MV（默认 true；若用户明确要现场/钢琴/翻唱则传 false）"
+                    },
+                    "up_name": {
+                        "type": "string",
+                        "description": "可选，用户指定的B站UP主昵称或UID"
+                    },
+                    "allow_cover_or_live": {
+                        "type": "boolean",
+                        "description": "当用户明确想听翻唱/Live现场版时设为 true（默认 false）"
+                    },
+                    "allow_long_mix": {
+                        "type": "boolean",
+                        "description": "当用户明确要求串烧、歌单合集或完整演唱会时设为 true（默认 false）"
+                    }
                 },
-                "prefer_mv": {
-                    "type": "boolean",
-                    "description": "是否优先搜索官方MV/音乐区MV（默认 true；若用户明确要现场/钢琴/翻唱则传 false）"
+                "required": ["query"]
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "name": "play_bilibili_video",
+            "description": "将经过检索验证的B站BV号发送给频道音响机器人（立即播放 !b v BV号，或加入队列 !b add BV号）。bvid必须来自 search_bilibili_music 返回的真实候选，严禁编造。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bvid": {
+                        "type": "string",
+                        "description": "目标视频的精确BV号（形如 BV1xx411c7mD，必须出自搜索候选或最近播放）"
+                    },
+                    "enqueue": {
+                        "type": "boolean",
+                        "description": "是否仅加入播放队列而不立即打断当前歌曲（false/省略=立即播放 !b v，true=加入队列 !b add）"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "可选，简短说明选择该版本的原因"
+                    }
                 },
-                "up_name": {
-                    "type": "string",
-                    "description": "可选，用户指定的B站UP主昵称或UID"
+                "required": ["bvid"]
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "name": "control_music_bot",
+            "description": "向频道里的音响机器人发送播放控制指令：暂停(!pause)、继续播放(!play)、停止(!stop)、切下一首(!b next)、回放上一首(!b pre)或停止并清空队列(!b clear)。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["pause", "resume", "stop", "next", "previous", "clear"],
+                        "description": "控制动作：pause 暂停，resume 继续/恢复播放，stop 停止，next 下一首，previous 上一首，clear 清空歌单队列"
+                    }
                 },
-                "allow_cover_or_live": {
-                    "type": "boolean",
-                    "description": "当用户明确想听翻唱/Live现场版时设为 true（默认 false）"
+                "required": ["action"]
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "name": "manage_preferred_music_up",
+            "description": "管理优先推荐的B站MV UP主收藏列表：添加（可留空以收藏最近刚点播那首歌的UP主）、移除或查看列表。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "remove", "list"],
+                        "description": "操作类型：add 添加，remove 移除，list 查看"
+                    },
+                    "up_name": {
+                        "type": "string",
+                        "description": "UP主昵称或UID；当 action 为 add 且留空时默认添加上一首点播歌曲的UP主"
+                    }
                 },
-                "allow_long_mix": {
-                    "type": "boolean",
-                    "description": "当用户明确要求串烧、歌单合集或完整演唱会时设为 true（默认 false）"
-                }
-            },
-            "required": ["query"]
-        }
-    }));
-    tools.push(json!({
-        "type": "function",
-        "name": "play_bilibili_video",
-        "description": "将经过检索验证的B站BV号发送给频道音响机器人（立即播放 !b v BV号，或加入队列 !b add BV号）。bvid必须来自 search_bilibili_music 返回的真实候选，严禁编造。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "bvid": {
-                    "type": "string",
-                    "description": "目标视频的精确BV号（形如 BV1xx411c7mD，必须出自搜索候选或最近播放）"
-                },
-                "enqueue": {
-                    "type": "boolean",
-                    "description": "是否仅加入播放队列而不立即打断当前歌曲（false/省略=立即播放 !b v，true=加入队列 !b add）"
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "可选，简短说明选择该版本的原因"
-                }
-            },
-            "required": ["bvid"]
-        }
-    }));
-    tools.push(json!({
-        "type": "function",
-        "name": "control_music_bot",
-        "description": "向频道里的音响机器人发送播放控制指令：暂停(!pause)、继续播放(!play)、停止(!stop)、切下一首(!b next)、回放上一首(!b pre)或停止并清空队列(!b clear)。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["pause", "resume", "stop", "next", "previous", "clear"],
-                    "description": "控制动作：pause 暂停，resume 继续/恢复播放，stop 停止，next 下一首，previous 上一首，clear 清空歌单队列"
-                }
-            },
-            "required": ["action"]
-        }
-    }));
-    tools.push(json!({
-        "type": "function",
-        "name": "manage_preferred_music_up",
-        "description": "管理优先推荐的B站MV UP主收藏列表：添加（可留空以收藏最近刚点播那首歌的UP主）、移除或查看列表。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["add", "remove", "list"],
-                    "description": "操作类型：add 添加，remove 移除，list 查看"
-                },
-                "up_name": {
-                    "type": "string",
-                    "description": "UP主昵称或UID；当 action 为 add 且留空时默认添加上一首点播歌曲的UP主"
-                }
-            },
-            "required": ["action"]
-        }
-    }));
+                "required": ["action"]
+            }
+        }));
+    }
 
     Value::Array(tools)
 }
@@ -1940,7 +1973,7 @@ mod tests {
     #[test]
     fn responses_request_body_includes_previous_id_and_store() {
         let input = vec![json!({ "role": "user", "content": "hi" })];
-        let tools_with_search = build_responses_tools(true, 60);
+        let tools_with_search = build_responses_tools(true, true, 60);
         let arr = tools_with_search.as_array().expect("tools array");
         assert_eq!(arr.len(), 14);
         assert_eq!(arr[0]["type"], "web_search");
@@ -1955,8 +1988,23 @@ mod tests {
         assert_eq!(arr[12]["name"], "control_music_bot");
         assert_eq!(arr[13]["name"], "manage_preferred_music_up");
 
-        let tools_without_search = build_responses_tools(false, 60);
+        let tools_without_search = build_responses_tools(false, true, 60);
         assert_eq!(tools_without_search.as_array().map(Vec::len), Some(13));
+
+        let tools_without_music = build_responses_tools(true, false, 60);
+        let no_music_arr = tools_without_music.as_array().expect("tools array");
+        assert_eq!(no_music_arr.len(), 10);
+        assert!(!no_music_arr.iter().any(|t| {
+            matches!(
+                t["name"].as_str(),
+                Some(
+                    "search_bilibili_music"
+                        | "play_bilibili_video"
+                        | "control_music_bot"
+                        | "manage_preferred_music_up"
+                )
+            )
+        }));
 
         let stateful = build_responses_request_body(
             "qwen3.8-omni-flash",
@@ -2089,6 +2137,7 @@ mod tests {
             bot_nickname: cfg.nickname.clone(),
             enable_search: true,
             channel_history_enabled: true,
+            music_bot_enabled: true,
             history_cutoff_at: None,
         };
         let mut session = SessionContext::new(900, 20, 16_000);
@@ -2414,6 +2463,7 @@ mod tests {
                     bot_nickname: cfg.nickname.clone(),
                     enable_search: false,
                     channel_history_enabled: true,
+                    music_bot_enabled: true,
                     history_cutoff_at: None,
                 };
 
@@ -2593,6 +2643,7 @@ mod tests {
             bot_nickname: "小爱同学".to_string(),
             enable_search: false,
             channel_history_enabled: false,
+            music_bot_enabled: false,
             history_cutoff_at: None,
         };
 
@@ -2741,6 +2792,7 @@ mod tests {
             bot_nickname: cfg.nickname.clone(),
             enable_search: false,
             channel_history_enabled: true,
+            music_bot_enabled: false,
             history_cutoff_at: None,
         };
 
@@ -2946,6 +2998,7 @@ mod tests {
             bot_nickname: cfg.nickname.clone(),
             enable_search: false,
             channel_history_enabled: true,
+            music_bot_enabled: true,
             history_cutoff_at: None,
         };
 

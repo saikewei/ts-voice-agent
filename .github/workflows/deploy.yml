@@ -44,14 +44,16 @@ jobs:
             exit 1
           fi
           docker compose --env-file /dev/null config --quiet
+          docker compose --env-file /dev/null -f docker-compose.yml -f docker-compose.nas.yml config --quiet
           sh -n scripts/deploy.sh
           sh -n scripts/fetch-models.sh
+          sh -n scripts/install.sh
 
       - name: Install native build dependencies
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libopus-dev cmake bzip2
+          sudo apt-get install -y --no-install-recommends pkg-config cmake bzip2
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -75,6 +77,8 @@ jobs:
           test -e /tmp/sherpa-onnx/lib/libonnxruntime.so
           echo "SHERPA_ONNX_LIB_DIR=/tmp/sherpa-onnx/lib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=/tmp/sherpa-onnx/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          echo "LIBOPUS_STATIC=1" >> "$GITHUB_ENV"
+          echo "LIBOPUS_NO_PKG=1" >> "$GITHUB_ENV"
 
       - name: Format, lint, and unit tests
         run: |
@@ -106,7 +110,10 @@ jobs:
             set -eu
             [ "$(id -u)" = "10001" ]
             test -x /app/ts-voice-agent
+            test -s /app/models/silero_vad.onnx
+            test -s /app/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt
             ldd /app/ts-voice-agent /usr/local/lib/libsherpa-onnx-c-api.so /usr/local/lib/libonnxruntime.so
+            ! ldd /app/ts-voice-agent | grep -q "libopus"
             ! ldd /app/ts-voice-agent /usr/local/lib/libsherpa-onnx-c-api.so /usr/local/lib/libonnxruntime.so | grep -q "not found"
           '
           docker run --rm --network none --read-only --tmpfs /tmp:size=32m \
@@ -178,7 +185,7 @@ jobs:
           host: ${{ secrets.NAS_HOST }}
           username: ${{ secrets.NAS_USER }}
           key: ${{ secrets.NAS_SSH_KEY }}
-          source: "docker-compose.yml,scripts/deploy.sh"
+          source: "docker-compose.yml,docker-compose.nas.yml,scripts/deploy.sh"
           target: "/volume1/docker/ts-voice-agent/tmp/releases/${{ github.sha }}"
 
       - name: Deploy and verify service

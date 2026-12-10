@@ -1,15 +1,13 @@
 services:
   ts-voice-agent:
-    # CI supplies an immutable revision tag and the selected registry.
     image: ${IMAGE_REGISTRY:-ghcr.io/saikewei}/ts-voice-agent:${IMAGE_TAG:-latest}
     container_name: ts-voice-agent
     restart: unless-stopped
-    # Bind strictly to host loopback; expose remotely only via tailscale serve if desired.
+    # Default bind is host loopback; override TS_WEB_BIND=0.0.0.0 only with TS_WEB_TOKEN set.
     ports:
-      - "127.0.0.1:${TS_WEB_PORT:-8095}:8095"
+      - "${TS_WEB_BIND:-127.0.0.1}:${TS_WEB_PORT:-8095}:8095"
     volumes:
-      - /volume1/docker/ts-voice-agent/data:/app/data
-      - /volume1/docker/ts-voice-agent/models:/app/models:ro
+      - ${TS_HOST_DATA_DIR:-./data}:/app/data
     read_only: true
     tmpfs:
       - /tmp:size=32m,noexec,nosuid,nodev
@@ -21,7 +19,7 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      TZ: Asia/Shanghai
+      TZ: ${TZ:-Asia/Shanghai}
       OMP_NUM_THREADS: "1"
       ORT_NUM_THREADS: "1"
       # TeamSpeak 3 connection
@@ -31,7 +29,8 @@ services:
       TS_CHANNEL_ID: ${TS_CHANNEL_ID:-}
       TS_CHANNEL_PASSWORD: ${TS_CHANNEL_PASSWORD:-}
       TS_NICKNAME: ${TS_NICKNAME:-小爱同学}
-      # Persistent files and healthcheck inside container mounts
+      # Persistent local storage, baked models, and healthcheck
+      TS_DATA_DIR: /app/data
       TS_IDENTITY_PATH: /app/data/identity.key
       TS_IDENTITY_SECURITY_LEVEL: ${TS_IDENTITY_SECURITY_LEVEL:-8}
       TS_HEALTH_FILE: /tmp/ts-voice-agent-healthy
@@ -75,14 +74,30 @@ services:
       TS_VOICE_CLONE_ENABLED: ${TS_VOICE_CLONE_ENABLED:-true}
       TS_VOICE_CLONE_MODEL: ${TS_VOICE_CLONE_MODEL:-cosyvoice-v3-flash}
       DASHSCOPE_VOICE_ENROLLMENT_URL: ${DASHSCOPE_VOICE_ENROLLMENT_URL:-https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization}
-      # Reminder store (shares NAS Redis over postgres-main_default)
+      TS_CHANNEL_HISTORY_ENABLED: ${TS_CHANNEL_HISTORY_ENABLED:-true}
+      TS_CHANNEL_HISTORY_SECS: ${TS_CHANNEL_HISTORY_SECS:-60}
+      # Optional external TS3 music bot integration (disabled by default in standalone mode)
+      TS_MUSIC_BOT_ENABLED: ${TS_MUSIC_BOT_ENABLED:-false}
+      TS_BILI_COOKIE: ${TS_BILI_COOKIE:-}
+      TS_BILI_PREFERRED_UPS: ${TS_BILI_PREFERRED_UPS:-}
+      TS_MUSIC_BOT_PLAY_PREFIX: ${TS_MUSIC_BOT_PLAY_PREFIX:-!b v}
+      TS_MUSIC_BOT_ADD_PREFIX: ${TS_MUSIC_BOT_ADD_PREFIX:-!b add}
+      TS_MUSIC_BOT_PAUSE_CMD: ${TS_MUSIC_BOT_PAUSE_CMD:-!pause}
+      TS_MUSIC_BOT_RESUME_CMD: ${TS_MUSIC_BOT_RESUME_CMD:-!play}
+      TS_MUSIC_BOT_STOP_CMD: ${TS_MUSIC_BOT_STOP_CMD:-!stop}
+      TS_MUSIC_BOT_NEXT_CMD: ${TS_MUSIC_BOT_NEXT_CMD:-!b next}
+      TS_MUSIC_BOT_PREV_CMD: ${TS_MUSIC_BOT_PREV_CMD:-!b pre}
+      TS_MUSIC_BOT_CLEAR_CMD: ${TS_MUSIC_BOT_CLEAR_CMD:-!b clear}
+      TS_MUSIC_BOT_NICKNAME: ${TS_MUSIC_BOT_NICKNAME:-}
+      # Persistence backend: "auto" picks local JSON files when REDIS_HOST is empty
+      TS_STORE_BACKEND: ${TS_STORE_BACKEND:-}
       TS_REMINDER_STORE: ${TS_REMINDER_STORE:-auto}
-      REDIS_HOST: ${REDIS_HOST:-redis_redis-stack-1}
+      REDIS_HOST: ${REDIS_HOST:-}
       REDIS_PORT: ${REDIS_PORT:-6379}
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       REDIS_DB: ${REDIS_DB:-3}
       REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-ts_voice_agent}
-      # Embedded Web Console (listen on all interfaces inside container; host binding stays 127.0.0.1)
+      # Embedded Web Console
       TS_WEB_ENABLED: ${TS_WEB_ENABLED:-true}
       TS_WEB_LISTEN: "0.0.0.0:8095"
       TS_WEB_TOKEN: ${TS_WEB_TOKEN:-}
@@ -101,10 +116,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    networks:
-      - default
-
-networks:
-  default:
-    name: postgres-main_default
-    external: true

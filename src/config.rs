@@ -12,7 +12,7 @@ use crate::audio::history::{
 };
 
 const DEFAULT_NICKNAME: &str = "小星助手";
-const DEFAULT_IDENTITY_PATH: &str = "data/identity.key";
+const DEFAULT_DATA_DIR: &str = "data";
 const DEFAULT_IDENTITY_SECURITY_LEVEL: u8 = 8;
 pub const DEFAULT_HEALTH_FILE: &str = "/tmp/ts-voice-agent-healthy";
 pub const DEFAULT_HEALTH_MAX_AGE_SECS: u64 = 30;
@@ -25,7 +25,6 @@ const DEFAULT_ECHO_SILENCE_FLUSH_MS: u64 = 700;
 
 const DEFAULT_KWS_MODEL_SUBDIR: &str = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01";
 const DEFAULT_MODELS_DIR: &str = "models";
-const DEFAULT_KEYWORDS_PATH: &str = "data/keywords.txt";
 const DEFAULT_KWS_PREFER_INT8: bool = true;
 const DEFAULT_KWS_SCORE: f32 = 2.0;
 const DEFAULT_KWS_THRESHOLD: f32 = 0.15;
@@ -62,6 +61,7 @@ const DEFAULT_VOICE_CLONE_MODEL: &str = "cosyvoice-v3-flash";
 const DEFAULT_DASHSCOPE_VOICE_ENROLLMENT_URL: &str =
     "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization";
 const DEFAULT_CHANNEL_HISTORY_ENABLED: bool = true;
+const DEFAULT_MUSIC_BOT_ENABLED: bool = true;
 const DEFAULT_MUSIC_BOT_PLAY_PREFIX: &str = "!b v";
 const DEFAULT_MUSIC_BOT_ADD_PREFIX: &str = "!b add";
 const DEFAULT_MUSIC_BOT_PAUSE_CMD: &str = "!pause";
@@ -80,6 +80,7 @@ pub struct Config {
     pub channel_id: Option<u64>,
     pub channel_password: Option<String>,
     pub nickname: String,
+    pub data_dir: PathBuf,
     pub identity_path: PathBuf,
     pub identity_security_level: u8,
     pub health_file: PathBuf,
@@ -138,6 +139,7 @@ pub struct Config {
     pub dashscope_voice_enrollment_url: String,
     pub channel_history_enabled: bool,
     pub channel_history_secs: u64,
+    pub music_bot_enabled: bool,
     pub bili_cookie: Option<String>,
     pub bili_preferred_ups: Vec<String>,
     pub music_bot_play_prefix: String,
@@ -166,6 +168,7 @@ impl fmt::Debug for Config {
                 &self.channel_password.as_ref().map(|_| "[REDACTED]"),
             )
             .field("nickname", &self.nickname)
+            .field("data_dir", &self.data_dir)
             .field("identity_path", &self.identity_path)
             .field("identity_security_level", &self.identity_security_level)
             .field("health_file", &self.health_file)
@@ -214,6 +217,7 @@ impl fmt::Debug for Config {
             .field("tts_volume", &self.tts_volume)
             .field("tts_rate", &self.tts_rate)
             .field("reminder_store", &self.reminder_store)
+            .field("resolved_store_backend", &self.resolved_store_backend())
             .field("redis_host", &self.redis_host)
             .field("redis_port", &self.redis_port)
             .field(
@@ -233,6 +237,7 @@ impl fmt::Debug for Config {
             )
             .field("channel_history_enabled", &self.channel_history_enabled)
             .field("channel_history_secs", &self.channel_history_secs)
+            .field("music_bot_enabled", &self.music_bot_enabled)
             .field(
                 "bili_cookie",
                 &self.bili_cookie.as_ref().map(|_| "[REDACTED]"),
@@ -260,6 +265,7 @@ struct FileConfig {
     channel_id: Option<u64>,
     channel_password: Option<String>,
     nickname: Option<String>,
+    data_dir: Option<PathBuf>,
     identity_path: Option<PathBuf>,
     identity_security_level: Option<u8>,
     health_file: Option<PathBuf>,
@@ -304,6 +310,7 @@ struct FileConfig {
     tts_sample_rate: Option<u32>,
     tts_volume: Option<u8>,
     tts_rate: Option<f32>,
+    store_backend: Option<String>,
     reminder_store: Option<String>,
     redis_host: Option<String>,
     redis_port: Option<u16>,
@@ -318,6 +325,7 @@ struct FileConfig {
     dashscope_voice_enrollment_url: Option<String>,
     channel_history_enabled: Option<bool>,
     channel_history_secs: Option<u64>,
+    music_bot_enabled: Option<bool>,
     bili_cookie: Option<String>,
     bili_preferred_ups: Option<Vec<String>>,
     music_bot_play_prefix: Option<String>,
@@ -387,6 +395,18 @@ impl Config {
         let server_address = non_empty_env(env, "TS_SERVER_ADDRESS")
             .or(file.server_address)
             .unwrap_or_default();
+        let data_dir = non_empty_env(env, "TS_DATA_DIR")
+            .map(PathBuf::from)
+            .or(file.data_dir)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
+        let identity_path = non_empty_env(env, "TS_IDENTITY_PATH")
+            .map(PathBuf::from)
+            .or(file.identity_path)
+            .unwrap_or_else(|| data_dir.join("identity.key"));
+        let kws_keywords_path = non_empty_env(env, "TS_KEYWORDS_PATH")
+            .map(PathBuf::from)
+            .or(file.kws_keywords_path)
+            .unwrap_or_else(|| data_dir.join("keywords.txt"));
 
         let cfg = Self {
             server_address,
@@ -397,10 +417,8 @@ impl Config {
             nickname: non_empty_env(env, "TS_NICKNAME")
                 .or(file.nickname)
                 .unwrap_or_else(|| DEFAULT_NICKNAME.to_string()),
-            identity_path: non_empty_env(env, "TS_IDENTITY_PATH")
-                .map(PathBuf::from)
-                .or(file.identity_path)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_IDENTITY_PATH)),
+            data_dir,
+            identity_path,
             identity_security_level: parse_env(env, "TS_IDENTITY_SECURITY_LEVEL")?
                 .or(file.identity_security_level)
                 .unwrap_or(DEFAULT_IDENTITY_SECURITY_LEVEL),
@@ -445,10 +463,7 @@ impl Config {
             kws_model_dir: non_empty_env(env, "TS_KWS_MODEL_DIR")
                 .map(PathBuf::from)
                 .or(file.kws_model_dir),
-            kws_keywords_path: non_empty_env(env, "TS_KEYWORDS_PATH")
-                .map(PathBuf::from)
-                .or(file.kws_keywords_path)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_KEYWORDS_PATH)),
+            kws_keywords_path,
             kws_prefer_int8: parse_bool_env(env, "TS_KWS_PREFER_INT8")?
                 .or(file.kws_prefer_int8)
                 .unwrap_or(DEFAULT_KWS_PREFER_INT8),
@@ -531,7 +546,9 @@ impl Config {
             tts_rate: parse_env(env, "DASHSCOPE_TTS_RATE")?
                 .or(file.tts_rate)
                 .unwrap_or(DEFAULT_TTS_RATE),
-            reminder_store: non_empty_env(env, "TS_REMINDER_STORE")
+            reminder_store: non_empty_env(env, "TS_STORE_BACKEND")
+                .or_else(|| non_empty_env(env, "TS_REMINDER_STORE"))
+                .or(file.store_backend)
                 .or(file.reminder_store)
                 .unwrap_or_else(|| DEFAULT_REMINDER_STORE.to_string())
                 .to_ascii_lowercase(),
@@ -568,6 +585,9 @@ impl Config {
             channel_history_secs: parse_env(env, "TS_CHANNEL_HISTORY_SECS")?
                 .or(file.channel_history_secs)
                 .unwrap_or(DEFAULT_CHANNEL_HISTORY_SECS),
+            music_bot_enabled: parse_bool_env(env, "TS_MUSIC_BOT_ENABLED")?
+                .or(file.music_bot_enabled)
+                .unwrap_or(DEFAULT_MUSIC_BOT_ENABLED),
             bili_cookie: non_empty_env(env, "TS_BILI_COOKIE").or(file.bili_cookie),
             bili_preferred_ups: parse_csv_env(env, "TS_BILI_PREFERRED_UPS")
                 .or(file.bili_preferred_ups)
@@ -675,11 +695,15 @@ impl Config {
             bail!("DASHSCOPE_TTS_RATE must be in 0.5..=2.0");
         }
         match self.reminder_store.as_str() {
-            "auto" | "redis" | "memory" => {}
-            other => bail!("TS_REMINDER_STORE must be auto, redis, or memory (got {other})"),
+            "auto" | "redis" | "file" | "memory" => {}
+            other => bail!(
+                "TS_STORE_BACKEND / TS_REMINDER_STORE must be auto, redis, file, or memory (got {other})"
+            ),
         }
         if self.reminder_store == "redis" && self.redis_host.is_none() {
-            bail!("REDIS_HOST must be set when TS_REMINDER_STORE=redis");
+            bail!(
+                "REDIS_HOST must be set when TS_STORE_BACKEND=redis (or TS_REMINDER_STORE=redis)"
+            );
         }
         if self.web_enabled {
             let _: std::net::SocketAddr = self
@@ -718,6 +742,25 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    pub fn resolved_data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn resolved_store_backend(&self) -> &'static str {
+        match self.reminder_store.as_str() {
+            "redis" => "redis",
+            "file" => "file",
+            "memory" => "memory",
+            _ => {
+                if self.redis_host.is_some() {
+                    "redis"
+                } else {
+                    "file"
+                }
+            }
+        }
     }
 
     pub fn resolved_kws_model_dir(&self) -> PathBuf {
@@ -932,5 +975,42 @@ mod tests {
         env.insert("TS_REMINDER_STORE".to_string(), "redis".to_string());
         let err = Config::from_sources(FileConfig::default(), &env).unwrap_err();
         assert!(err.to_string().contains("REDIS_HOST"));
+    }
+
+    #[test]
+    fn store_backend_auto_resolves_file_without_redis_and_redis_with_host() {
+        let cfg = Config::for_tests();
+        assert_eq!(cfg.resolved_store_backend(), "file");
+        assert!(cfg.music_bot_enabled);
+
+        let mut env = HashMap::new();
+        env.insert(
+            "TS_SERVER_ADDRESS".to_string(),
+            "ts.example.local:9987".to_string(),
+        );
+        env.insert("REDIS_HOST".to_string(), "redis".to_string());
+        let with_redis = Config::from_sources(FileConfig::default(), &env).unwrap();
+        assert_eq!(with_redis.resolved_store_backend(), "redis");
+
+        env.insert("TS_STORE_BACKEND".to_string(), "file".to_string());
+        let forced_file = Config::from_sources(FileConfig::default(), &env).unwrap();
+        assert_eq!(forced_file.resolved_store_backend(), "file");
+
+        env.insert("TS_DATA_DIR".to_string(), "/var/lib/ts-voice".to_string());
+        env.insert("TS_MUSIC_BOT_ENABLED".to_string(), "false".to_string());
+        let custom_data = Config::from_sources(FileConfig::default(), &env).unwrap();
+        assert_eq!(
+            custom_data.resolved_data_dir(),
+            Path::new("/var/lib/ts-voice")
+        );
+        assert_eq!(
+            custom_data.identity_path,
+            PathBuf::from("/var/lib/ts-voice/identity.key")
+        );
+        assert_eq!(
+            custom_data.kws_keywords_path,
+            PathBuf::from("/var/lib/ts-voice/keywords.txt")
+        );
+        assert!(!custom_data.music_bot_enabled);
     }
 }

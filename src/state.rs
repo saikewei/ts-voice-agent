@@ -28,6 +28,7 @@ pub struct RuntimeSwitches {
     pub echo_mode: AtomicBool,
     pub voice_clone_enabled: AtomicBool,
     pub channel_history_enabled: AtomicBool,
+    pub music_bot_enabled: AtomicBool,
 }
 
 impl RuntimeSwitches {
@@ -41,6 +42,7 @@ impl RuntimeSwitches {
             echo_mode: AtomicBool::new(cfg.echo_mode),
             voice_clone_enabled: AtomicBool::new(cfg.voice_clone_enabled),
             channel_history_enabled: AtomicBool::new(cfg.channel_history_enabled),
+            music_bot_enabled: AtomicBool::new(cfg.music_bot_enabled),
         }
     }
 
@@ -54,6 +56,7 @@ impl RuntimeSwitches {
             echo_mode: self.echo_mode.load(Ordering::Relaxed),
             voice_clone_enabled: self.voice_clone_enabled.load(Ordering::Relaxed),
             channel_history_enabled: self.channel_history_enabled.load(Ordering::Relaxed),
+            music_bot_enabled: self.music_bot_enabled.load(Ordering::Relaxed),
         }
     }
 
@@ -82,6 +85,9 @@ impl RuntimeSwitches {
         if let Some(v) = patch.channel_history_enabled {
             self.channel_history_enabled.store(v, Ordering::Relaxed);
         }
+        if let Some(v) = patch.music_bot_enabled {
+            self.music_bot_enabled.store(v, Ordering::Relaxed);
+        }
     }
 }
 
@@ -95,6 +101,7 @@ pub struct SwitchesSnapshot {
     pub echo_mode: bool,
     pub voice_clone_enabled: bool,
     pub channel_history_enabled: bool,
+    pub music_bot_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -107,6 +114,7 @@ pub struct SwitchesPatch {
     pub echo_mode: Option<bool>,
     pub voice_clone_enabled: Option<bool>,
     pub channel_history_enabled: Option<bool>,
+    pub music_bot_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

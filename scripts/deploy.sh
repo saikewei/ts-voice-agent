@@ -16,10 +16,12 @@ esac
   echo "Missing Silero VAD model in $project_dir/models" >&2; exit 1;
 }
 [ -s "$project_dir/models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt" ] || {
-  echo "Missing KWS model files in $project_dir/models" >&2; exit 1;
+  echo "Missing KWS model files in $project_dir/models" >&2; exit 1
 }
 
 export IMAGE_TAG="$DEPLOY_SHA"
+export TS_HOST_DATA_DIR="$project_dir/data"
+export TS_HOST_MODELS_DIR="$project_dir/models"
 
 compose() {
   docker compose \
@@ -27,6 +29,7 @@ compose() {
     --project-directory "$project_dir" \
     --env-file "$project_dir/.env" \
     --file "$release_dir/docker-compose.yml" \
+    --file "$release_dir/docker-compose.nas.yml" \
     "$@"
 }
 
